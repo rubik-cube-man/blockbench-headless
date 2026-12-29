@@ -1,0 +1,5 @@
+{
+  "name": "supergateway-image",
+  "private": true,
+  "dependencies": { "supergateway": "4.5.0" }
+}
