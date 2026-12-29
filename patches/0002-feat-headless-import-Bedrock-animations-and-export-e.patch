@@ -1,0 +1,549 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rubik-cube-man <1919557+rubik-cube-man@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:22:55 +0000
+Subject: [PATCH 2/4] feat(headless): import Bedrock animations and export
+ every clip field
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ headless/README.md                            |   1 +
+ .../formats/bedrock-animation-import.test.ts  |  89 ++++++++
+ headless/formats/bedrock-animation-import.ts  | 204 ++++++++++++++++++
+ headless/formats/bedrock-animation.test.ts    |   3 +-
+ headless/formats/bedrock-animation.ts         |  73 ++++++-
+ headless/server.ts                            |   2 +-
+ headless/tools/bedrock-import.ts              |  37 +++-
+ 7 files changed, 397 insertions(+), 12 deletions(-)
+ create mode 100644 headless/formats/bedrock-animation-import.test.ts
+ create mode 100644 headless/formats/bedrock-animation-import.ts
+
+diff --git a/headless/README.md b/headless/README.md
+index 94d0e19..4808fca 100644
+--- a/headless/README.md
++++ b/headless/README.md
+@@ -78,6 +78,7 @@ bun run headless/call.ts --root ./models bbmodel_edit @ops.json
+ | `bbmodel_export_bedrock_animation` | Compiles Bedrock animation JSON with Blockbench's coordinate and keyframe conventions |
+ | `bbmodel_export_java_block`, `bbmodel_import_java_block` | Java Edition block/item model `.json` out and in, ported from Blockbench's Java Block/Item codec |
+ | `bbmodel_export_modded_entity` | Java entity model class from Blockbench's Modded Entity templates (Forge 1.7–1.17+, Fabric Yarn) |
++| `bbmodel_import_bedrock_geometry`, `bbmodel_import_bedrock_animation` | Turn Bedrock geometry, textures and animations into a `.bbmodel`; files can be paths or sent inline |
+ | `bbmodel_render`, `bbmodel_contact_sheet` | Render one view, or several views at once, to PNG |
+ | `bbmodel_web_url` | Link that opens a model in the Blockbench web app with the file inside the URL |
+ | `blockbench_launch` | Start the Blockbench desktop app, optionally opening a file, and wait for its MCP plugin if asked |
+diff --git a/headless/formats/bedrock-animation-import.test.ts b/headless/formats/bedrock-animation-import.test.ts
+new file mode 100644
+index 0000000..1a359c9
+--- /dev/null
++++ b/headless/formats/bedrock-animation-import.test.ts
+@@ -0,0 +1,89 @@
++import { describe, expect, test } from "bun:test";
++import { applyOperations, operationSchema } from "../edit/operations";
++import { creatureModel } from "../test-fixtures";
++import { compileBedrockAnimations } from "./bedrock-animation";
++import { importBedrockAnimations } from "./bedrock-animation-import";
++
++const exported = (doc: Parameters<typeof compileBedrockAnimations>[0]): unknown => JSON.parse(JSON.stringify(compileBedrockAnimations(doc).animation));
++
++/** Clips with every feature that has a place in a .bbmodel, written the way the exporter writes them. */
++const FEATURES = {
++  format_version: "1.8.0",
++  animations: {
++    "animation.creature.all": {
++      loop: true,
++      animation_length: 1.5,
++      override_previous_animation: true,
++      anim_time_update: "q.modified_distance_moved * 0.5",
++      blend_weight: 0.5,
++      start_delay: "0.1 * v.offset",
++      loop_delay: 2,
++      bones: {
++        body: { rotation: [-12.5, "math.sin(q.anim_time * 90) * 10", 5], position: ["v.x ? -1 : 2", 0, -3], scale: 1.2 },
++        head: {
++          relative_to: { rotation: "entity" },
++          rotation: { "0.0": [0, 0, 0.01], "0.25": [10, -20, 30], "0.5": { pre: [10, -20, 30], post: [0, 5, 0] }, "0.7917": { pre: [1, 2, 3], post: [4, 5, 6] }, "1.0": [7, 8, 9] },
++          position: { "0.0": { post: [0, 0, 0], lerp_mode: "catmullrom" }, "0.5": { post: [-1, 2, 3], lerp_mode: "catmullrom" }, "1.0": { pre: [-1, 0, 0], post: [1, 0, 0], lerp_mode: "catmullrom" } },
++          scale: ["1 + q.life_time", 1, 1],
++        },
++      },
++      sound_effects: { "0.5": { effect: "step" } },
++      particle_effects: { "0.0": { effect: "dust", locator: "foot", pre_effect_script: "v.size = 1;" }, "1.0": [{ effect: "a", bind_to_actor: false }, { effect: "b" }] },
++      timeline: { "0.0": ["v.a = 1;", "v.b = 2;"], "0.25": "@s creature:roar" },
++    },
++    "animation.creature.hold": { loop: "hold_on_last_frame", animation_length: 1, bones: { leg_front_l: { scale: ["v.s", "v.s", 1] } } },
++  },
++};
++
++describe("importBedrockAnimations (port of Blockbench's Bedrock animation codec)", () => {
++  test("every supported feature comes back unchanged", () => {
++    const { doc, imported, notes } = importBedrockAnimations(creatureModel(), FEATURES);
++    expect(imported.map((clip) => [clip.name, clip.loop, clip.length])).toEqual([["animation.creature.all", "loop", 1.5], ["animation.creature.hold", "hold", 1]]);
++    expect(notes).toEqual(["Effects use locators the model does not have: foot."]);
++    expect(exported(doc)).toEqual(FEATURES);
++  });
++
++  test("mirrors position X and rotation X and Y, and reads holds as step keyframes", () => {
++    const { doc } = importBedrockAnimations(creatureModel(), FEATURES);
++    const uuid = doc.groups.find((group) => group.name === "head")?.uuid ?? "";
++    const keys = doc.animations?.[0]?.animators[uuid]?.keyframes.filter((key) => key.channel === "rotation") ?? [];
++    expect(keys.map((key) => [key.time, key.interpolation, key.data_points.length])).toEqual([[0, "linear", 1], [0.25, "step", 1], [0.5, "linear", 1], [0.7917, "linear", 2], [1, "linear", 1]]);
++    expect(keys[1]?.data_points).toEqual([{ x: -10, y: 20, z: 30 }]);
++  });
++
++  test("clips built with bbmodel_edit survive export, import and export", () => {
++    const { doc } = applyOperations(creatureModel(true), operationSchema.array().parse([
++      { op: "set_keyframe", animation: "animation.creature.walk", bone: "head", channel: "position", time: 0.3, value: [1, "math.cos(q.anim_time)", 0], interpolation: "step" },
++      { op: "set_keyframe", animation: "animation.creature.walk", bone: "head", channel: "position", time: 0.7, value: [2, 0, 0], interpolation: "catmullrom" },
++    ]));
++    const first = exported(doc);
++    const back = importBedrockAnimations({ ...doc, animations: [] }, first);
++    expect(back.notes).toEqual([]);
++    expect(exported(back.doc)).toEqual(first);
++  });
++
++  test("mirrors a single value per axis", () => {
++    const { doc } = importBedrockAnimations(creatureModel(), { animations: { spin: { bones: { body: { rotation: 5, position: "v.p" } } } } });
++    expect((exported(doc) as { animations: unknown }).animations).toEqual({ spin: { loop: true, bones: { body: { rotation: [5, 5, 5], position: ["v.p", "v.p", "v.p"] } } } });
++  });
++
++  test("keeps unknown bones and reports what does not match", () => {
++    const { doc, notes } = importBedrockAnimations(creatureModel(), { animations: { wave: { loop: false, mood: 1, bones: { tail: { rotation: [1, 2, 3] }, HEAD: { scale: 2 } } } } });
++    expect(notes).toEqual([
++      "The model has no bone tail. Their keyframes are kept and exported again, but nothing moves in renders.",
++      "An export uses the model's spelling of these bones: HEAD → head.",
++      "Not kept, so an export leaves them out: animation mood.",
++    ]);
++    expect((exported(doc) as { animations: { wave: { bones: unknown } } }).animations.wave.bones).toEqual({ tail: { rotation: [1, 2, 3] }, head: { scale: 2 } });
++  });
++
++  test("selects clips, refuses duplicates unless told to replace, and explains wrong files", () => {
++    const one = importBedrockAnimations(creatureModel(true), FEATURES, { animations: ["animation.creature.hold"] }).doc;
++    expect(one.animations?.map((clip) => clip.name)).toEqual(["animation.creature.walk", "animation.creature.hold"]);
++    expect(() => importBedrockAnimations(one, FEATURES)).toThrow("The model already has animation.creature.hold. Pass overwrite: true to replace.");
++    expect(importBedrockAnimations(one, FEATURES, { overwrite: true }).doc.animations?.map((clip) => clip.name)).toEqual(["animation.creature.walk", "animation.creature.hold", "animation.creature.all"]);
++    expect(() => importBedrockAnimations(one, FEATURES, { animations: ["nope"] })).toThrow("No animation named nope. This file has: animation.creature.all, animation.creature.hold.");
++    expect(() => importBedrockAnimations(one, { animation_controllers: {} })).toThrow("animation controller file");
++    expect(() => importBedrockAnimations(one, [])).toThrow("No Bedrock animations found");
++  });
++});
+diff --git a/headless/formats/bedrock-animation-import.ts b/headless/formats/bedrock-animation-import.ts
+new file mode 100644
+index 0000000..bf3b7b5
+--- /dev/null
++++ b/headless/formats/bedrock-animation-import.ts
+@@ -0,0 +1,204 @@
++/**
++ * Bedrock animation (`.animation.json`) importer for `.bbmodel` documents, the
++ * reverse of `./bedrock-animation`.
++ *
++ * Ported from Blockbench (https://github.com/JannisX11/blockbench, GPL-3.0, by
++ * JannisX11 and contributors): `loadFile` in js/formats/bedrock/bedrock_animation.js.
++ *
++ * Differences from Blockbench, all so that an export gives the file back:
++ *
++ * - One number or expression for a whole position or rotation is mirrored per
++ *   axis like a list. Blockbench keeps it, and its export then flips the sign.
++ * - Step interpolation is only recognised between linear keyframes, because a
++ *   catmullrom keyframe has no step form.
++ * - Fields a `.bbmodel` has no place for are listed in `notes`.
++ *
++ * Not ported: animation controllers, Blockbench's preview values for Molang
++ * variables, and its lookup of particle and sound files.
++ *
++ * @module
++ */
++
++import { z } from "zod";
++import { invertMolang } from "../document/molang";
++import type { DataPoint, IAnimation, IAnimator, IBBModel, IKeyframe } from "../document/schema";
++import { EFFECTS_ANIMATOR_KEY, locatorsOf } from "../edit/particle-operations";
++
++/** Import options. */
++export interface IBedrockAnimationImportOptions {
++  /** Names of the clips to import; empty for all. */
++  animations?: readonly string[];
++  /** Replace clips of the same name instead of failing. */
++  overwrite?: boolean;
++}
++
++/** What an animation import did. */
++export interface IBedrockAnimationImportResult {
++  doc: IBBModel;
++  imported: IAnimation[];
++  notes: string[];
++}
++
++const molang = z.union([z.number(), z.string()]);
++const valueSchema = z.union([molang, z.tuple([molang, molang, molang])]);
++const keySchema = z.union([valueSchema, z.object({ pre: valueSchema.optional(), post: valueSchema.optional(), lerp_mode: z.string().optional() })]);
++const channelSchema = z.union([valueSchema, z.object({ pre: valueSchema.optional(), post: valueSchema, lerp_mode: z.string().optional() }), z.record(z.string().regex(/^\d*\.?\d+$/, "Keyframe times are numbers in seconds."), keySchema)]);
++const boneSchema = z.object({ rotation: channelSchema.optional(), position: channelSchema.optional(), scale: channelSchema.optional(), relative_to: z.object({ rotation: z.string().optional() }).optional() }).passthrough();
++const effectSchema = z.object({ effect: z.string(), locator: z.string().optional(), pre_effect_script: z.string().optional(), bind_to_actor: z.boolean().optional() }).passthrough();
++const oneOrMore = <T extends z.ZodType>(schema: T) => z.record(z.string(), z.union([schema.transform((entry) => [entry]), z.array(schema)])).default({});
++
++const clipSchema = z
++  .object({
++    loop: z.union([z.boolean(), z.literal("hold_on_last_frame")]).default(false),
++    animation_length: z.number().min(0).default(0),
++    override_previous_animation: z.boolean().default(false),
++    anim_time_update: molang.default(""),
++    blend_weight: molang.default(""),
++    start_delay: molang.default(""),
++    loop_delay: molang.default(""),
++    bones: z.record(z.string(), boneSchema).default({}),
++    sound_effects: oneOrMore(effectSchema),
++    particle_effects: oneOrMore(effectSchema),
++    timeline: oneOrMore(z.string()),
++  })
++  .passthrough();
++
++type Molang = z.infer<typeof molang>;
++type Value = z.infer<typeof valueSchema>;
++type Channel = "rotation" | "position" | "scale";
++
++const CHANNELS: readonly Channel[] = ["rotation", "position", "scale"];
++
++function dataPoint(value: Value, channel: Channel): DataPoint {
++  const [x, y, z] = Array.isArray(value) ? value : [value, value, value];
++  // Adding 0 turns -0 into 0.
++  const mirror = (axis: Molang): Molang => (typeof axis === "number" ? invertMolang(axis) as number + 0 : invertMolang(axis));
++  return { x: channel === "scale" ? x : mirror(x), y: channel === "rotation" ? mirror(y) : y, z };
++}
++
++const samePoint = (a: DataPoint | undefined, b: DataPoint | undefined): boolean => a !== undefined && b !== undefined && a.x === b.x && a.y === b.y && a.z === b.z;
++
++function importKeyframe(time: number, key: z.infer<typeof keySchema>, channel: Channel): IKeyframe {
++  const isPlain = typeof key !== "object" || Array.isArray(key);
++  const values = (isPlain ? [key] : [key.pre, key.post]).filter((value) => value !== undefined);
++  const points = values.map((value) => dataPoint(value, channel));
++  return {
++    channel,
++    data_points: samePoint(points[0], points[1]) ? points.slice(0, 1) : points,
++    uuid: crypto.randomUUID(),
++    time,
++    color: -1,
++    ...(channel === "scale" ? { uniform: values.every((value) => !Array.isArray(value)) } : {}),
++    interpolation: (isPlain ? undefined : key.lerp_mode) ?? "linear",
++  };
++}
++
++/** Bedrock has no step keyframes: a hold is written as a jump whose `pre` repeats the value before it. */
++function detectSteps(keys: readonly IKeyframe[]): IKeyframe[] {
++  const holds = keys.map((key, index) => {
++    const next = keys[index + 1];
++    return next?.data_points.length === 2 && key.interpolation === "linear" && next.interpolation === "linear" && samePoint(key.data_points.at(-1), next.data_points[0]);
++  });
++  return keys.map((key, index) => ({ ...key, ...(holds[index] ? { interpolation: "step" } : {}), data_points: holds[index - 1] ? key.data_points.slice(1) : key.data_points }));
++}
++
++function importChannel(source: z.infer<typeof channelSchema> | undefined, channel: Channel): IKeyframe[] {
++  if (source === undefined) return [];
++  if (typeof source !== "object" || Array.isArray(source) || "post" in source) return [importKeyframe(0, source as z.infer<typeof keySchema>, channel)];
++  const keys = Object.entries(source).map(([time, key]) => importKeyframe(Number(time), key as z.infer<typeof keySchema>, channel));
++  return detectSteps(keys.toSorted((a, b) => a.time - b.time));
++}
++
++function importEffects({ sound_effects, particle_effects, timeline }: z.infer<typeof clipSchema>): IKeyframe[] {
++  const keyframe = (channel: string, time: string, data_points: DataPoint[]): IKeyframe => ({ channel, data_points, uuid: crypto.randomUUID(), time: Number(time), color: -1, interpolation: "linear" });
++  return [
++    ...Object.entries(sound_effects).map(([time, effects]) => keyframe("sound", time, effects.map(({ effect, locator = "" }) => ({ effect, locator, file: "" })))),
++    ...Object.entries(particle_effects).map(([time, effects]) => keyframe("particle", time, effects.map(({ effect, locator = "", pre_effect_script: script = "", bind_to_actor = true }) => ({ effect, locator, script, file: "", bind_to_actor })))),
++    ...Object.entries(timeline).map(([time, lines]) => keyframe("timeline", time, [{ script: lines.join("\n") }])),
++  ];
++}
++
++/** Blockbench's `calculateSnappingFromKeyframes`, trying its default 24 first and only accepting a rate that keeps every time to the 4 decimals an export writes. */
++function snappingFor(times: readonly number[]): number | undefined {
++  const keeps = (rate: number): boolean => times.every((time) => Math.abs(Math.round(time * rate) / rate - time) <= 0.00005);
++  return [24, ...Array.from({ length: 91 }, (_, i) => 10 + i)].find(keeps);
++}
++
++/** Fields the importer does not read, such as `bone scale_mode`. */
++function unreadFields(clip: z.infer<typeof clipSchema>): string[] {
++  const extra = (kind: string, value: object, known: object): string[] => Object.keys(value).filter((key) => !(key in known)).map((key) => `${kind} ${key}`);
++  const effects = [...Object.values(clip.sound_effects), ...Object.values(clip.particle_effects)].flat();
++  return [...extra("animation", clip, clipSchema.shape), ...Object.values(clip.bones).flatMap((bone) => extra("bone", bone, boneSchema.shape)), ...effects.flatMap((effect) => extra("effect", effect, effectSchema.shape))];
++}
++
++function importClip(name: string, clip: z.infer<typeof clipSchema>, groups: ReadonlyMap<string, { uuid: string }>): IAnimation {
++  const bones = Object.entries(clip.bones).map(([bone, source]): [string, IAnimator] => [
++    // An unknown bone keeps its keyframes under an ID of its own, like in Blockbench.
++    groups.get(bone.toLowerCase())?.uuid ?? crypto.randomUUID(),
++    {
++      name: bone,
++      type: "bone",
++      ...(source.relative_to?.rotation === "entity" ? { rotation_global: true } : {}),
++      keyframes: CHANNELS.flatMap((channel) => importChannel(source[channel], channel)),
++    },
++  ]);
++  const effects = importEffects(clip);
++  const snapping = snappingFor([...bones.flatMap(([, animator]) => animator.keyframes), ...effects].map((keyframe) => keyframe.time));
++  return {
++    uuid: crypto.randomUUID(),
++    name,
++    loop: clip.loop === "hold_on_last_frame" ? "hold" : clip.loop ? "loop" : "once",
++    override: clip.override_previous_animation,
++    length: clip.animation_length,
++    ...(snapping === undefined ? {} : { snapping }),
++    selected: false,
++    anim_time_update: String(clip.anim_time_update),
++    blend_weight: String(clip.blend_weight),
++    start_delay: String(clip.start_delay),
++    loop_delay: String(clip.loop_delay),
++    animators: { ...Object.fromEntries(bones), ...(effects.length ? { [EFFECTS_ANIMATOR_KEY]: { name: "Effects", type: "effect", keyframes: effects } } : {}) },
++  };
++}
++
++/**
++ * Adds the clips of a Bedrock animation file to a document.
++ *
++ * @param doc - Model with the bones the clips move; bones are matched by name without regard to case.
++ * @param json - A parsed Bedrock animation file.
++ * @throws Error when the file has no animations, a requested clip is missing, or a clip exists and `overwrite` is off.
++ */
++export function importBedrockAnimations(doc: IBBModel, json: unknown, options: IBedrockAnimationImportOptions = {}): IBedrockAnimationImportResult {
++  const file = z.object({ animations: z.record(z.string(), z.unknown()).optional(), animation_controllers: z.unknown().optional() }).safeParse(json).data;
++  if (!file?.animations) {
++    throw new Error(file?.animation_controllers === undefined ? 'No Bedrock animations found: expected an "animations" object.' : "This is an animation controller file. Only animation clips can be imported.");
++  }
++  const wanted = options.animations?.length ? options.animations : Object.keys(file.animations);
++  const missing = wanted.filter((name) => file.animations?.[name] === undefined);
++  if (missing.length) throw new Error(`No animation named ${missing.join(", ")}. This file has: ${Object.keys(file.animations).join(", ")}.`);
++  const existing = doc.animations ?? [];
++  const clashes = existing.filter((animation) => wanted.includes(animation.name)).map((animation) => animation.name);
++  if (clashes.length && !options.overwrite) throw new Error(`The model already has ${clashes.join(", ")}. Pass overwrite: true to replace.`);
++
++  const groups = new Map(doc.groups.toReversed().map((group) => [group.name.toLowerCase(), group]));
++  const clips = wanted.map((name) => ({ name, clip: z.object({ [name]: clipSchema }).parse(file.animations)[name] as z.infer<typeof clipSchema> }));
++  const imported = clips.map(({ name, clip }) => importClip(name, clip, groups));
++
++  const unique = (list: readonly string[]): string[] => [...new Set(list)];
++  const boneNames = unique(clips.flatMap(({ clip }) => Object.keys(clip.bones)));
++  const unknown = boneNames.filter((name) => !groups.has(name.toLowerCase()));
++  const recased = boneNames.flatMap((name) => { const group = groups.get(name.toLowerCase()); return group && group.name !== name ? [`${name} → ${group.name}`] : []; });
++  const locators = new Set(locatorsOf(doc).map((locator) => locator.name));
++  const effectLocators = unique(clips.flatMap(({ clip }) => [...Object.values(clip.sound_effects), ...Object.values(clip.particle_effects)].flat().flatMap((effect) => effect.locator ?? [])));
++  const lost = effectLocators.filter((name) => !locators.has(name));
++  const unread = unique(clips.flatMap(({ clip }) => unreadFields(clip)));
++  return {
++    doc: { ...doc, animations: [...existing.map((animation) => imported.find((clip) => clip.name === animation.name) ?? animation), ...imported.filter((clip) => !clashes.includes(clip.name))] },
++    imported,
++    notes: [
++      ...(unknown.length ? [`The model has no bone ${unknown.join(", ")}. Their keyframes are kept and exported again, but nothing moves in renders.`] : []),
++      ...(recased.length ? [`An export uses the model's spelling of these bones: ${recased.join(", ")}.`] : []),
++      ...(lost.length ? [`Effects use locators the model does not have: ${lost.join(", ")}.`] : []),
++      ...(unread.length ? [`Not kept, so an export leaves them out: ${unread.join(", ")}.`] : []),
++    ],
++  };
++}
+diff --git a/headless/formats/bedrock-animation.test.ts b/headless/formats/bedrock-animation.test.ts
+index c6bdeea..68f1119 100644
+--- a/headless/formats/bedrock-animation.test.ts
++++ b/headless/formats/bedrock-animation.test.ts
+@@ -56,7 +56,8 @@ describe("compileBedrockAnimations (port of Blockbench's Bedrock animation codec
+     const body = (exported.animations as Record<string, ICompiledAnimation>)[customized.name];
+     const bodyBones = body?.bones?.body;
+     expect(body).toMatchObject({ loop: "hold_on_last_frame", animation_length: 1 });
+-    expect(bodyBones?.rotation).toMatchObject({ "0.0": ["-12.5", "-math.sin(q.anim_time)", 5] });
++    // Like Blockbench: numeric strings become numbers, and a lone keyframe is written as its value.
++    expect(bodyBones?.rotation).toEqual([-12.5, "-math.sin(q.anim_time)", 5]);
+     expect(bodyBones?.position).toMatchObject({
+       "0.0": [-1, 2, 3],
+       "0.5": { pre: [-1, 2, 3], post: ["-math.sin(q.anim_time)", 0, 0] },
+diff --git a/headless/formats/bedrock-animation.ts b/headless/formats/bedrock-animation.ts
+index 8d2fdf7..fc5ad11 100644
+--- a/headless/formats/bedrock-animation.ts
++++ b/headless/formats/bedrock-animation.ts
+@@ -6,7 +6,7 @@
+  */
+ 
+ import { invertMolang } from "../document/molang";
+-import type { IAnimation, IBBModel, IKeyframe } from "../document/schema";
++import type { IAnimation, IAnimator, IBBModel, IKeyframe } from "../document/schema";
+ 
+ /** Compile options. */
+ export interface IBedrockAnimationCompileOptions {
+@@ -31,11 +31,18 @@ function roundTime(time: number): number {
+   return Number(time.toFixed(4));
+ }
+ 
++/** Blockbench's `exportMolang`: numeric strings become numbers, expressions lose their line breaks. */
++function exportMolang(value: unknown): string | number {
++  if (typeof value === "number") return value;
++  const text = String(value);
++  return text.trim() !== "" && !Number.isNaN(Number(text)) ? Number(text) : text.replace(/\n/g, "");
++}
++
+ function valueAt(keyframe: IKeyframe, index: number, channel: TransformChannel): [string | number, string | number, string | number] {
+   const point = keyframe.data_points[index] ?? keyframe.data_points[0];
+   return AXES.map((axis) => {
+     const value = point?.[axis];
+-    return value === undefined ? (channel === "scale" ? 1 : 0) : value;
++    return value === undefined ? (channel === "scale" ? 1 : 0) : exportMolang(value);
+   }) as [string | number, string | number, string | number];
+ }
+ 
+@@ -53,7 +60,7 @@ function compileKeyframe(
+ ): unknown {
+   const points = keyframe.data_points;
+   if (keyframe.interpolation === "catmullrom") {
+-    const includePre = (!previous && keyframe.time > 0) || (previous !== undefined && previous.interpolation !== "catmullrom");
++    const includePre = points.length > 1 || (!previous && keyframe.time > 0) || (previous !== undefined && previous.interpolation !== "catmullrom");
+     return {
+       ...(includePre ? { pre: bedrockVector(valueAt(keyframe, 0, channel), channel) } : {}),
+       post: bedrockVector(valueAt(keyframe, includePre ? 1 : 0, channel), channel),
+@@ -75,6 +82,47 @@ function compileKeyframe(
+   };
+ }
+ 
++/** Blockbench's keyframe compression: a channel with one plain keyframe is written as its value, uniform scale as one number. */
++function compressChannel(values: Json, keys: readonly IKeyframe[], channel: TransformChannel): unknown {
++  const [only] = Object.values(values);
++  if (Object.keys(values).length !== 1 || keys[0]?.data_points.length !== 1 || !Array.isArray(only)) return values;
++  return channel === "scale" && only.every((axis) => axis === only[0]) ? only[0] : only;
++}
++
++const hasCode = (script: string): boolean => script.replace(/[\s;.]+/g, "") !== "";
++const oneOrMore = <T,>(list: readonly T[]): T | readonly T[] | undefined => (list.length > 1 ? list : list[0]);
++
++/** Molang lines of a timeline keyframe. Commands and entity events (`/say hi`, `@s my:event`) take no semicolon. */
++function compileTimeline(keyframe: IKeyframe): unknown {
++  const lines = keyframe.data_points.flatMap(({ script }) => (typeof script === "string" ? script.split("\n") : [])).filter(hasCode);
++  return oneOrMore(lines.map((line) => (/;\s*$|^[/@]/.test(line) ? line : `${line};`)));
++}
++
++function compileEffects(keyframe: IKeyframe): unknown {
++  return oneOrMore(
++    keyframe.data_points.flatMap(({ effect, locator, bind_to_actor, script }) => {
++      if (!effect) return [];
++      const code = typeof script === "string" && hasCode(script) ? { pre_effect_script: script.endsWith(";") ? script : `${script};` } : {};
++      return [{ effect, ...(locator ? { locator } : {}), ...(bind_to_actor === false ? { bind_to_actor } : {}), ...code }];
++    }),
++  );
++}
++
++/** The `sound_effects`, `particle_effects` and `timeline` of an Effects track. */
++function compileEffectTrack({ keyframes }: IAnimator, snapping: number | undefined): Json {
++  const tracks = [["sound_effects", "sound", compileEffects], ["particle_effects", "particle", compileEffects], ["timeline", "timeline", compileTimeline]] as const;
++  return Object.fromEntries(
++    tracks.flatMap(([field, channel, compile]) => {
++      const entries = keyframes
++        .filter((keyframe) => keyframe.channel === channel)
++        .toSorted((left, right) => left.time - right.time)
++        .map((keyframe) => [timecode(keyframe.time, snapping), compile(keyframe)] as const)
++        .filter(([, value]) => value !== undefined);
++      return entries.length ? [[field, Object.fromEntries(entries)]] : [];
++    }),
++  );
++}
++
+ function compileAnimation(animation: IAnimation, groups: ReadonlyMap<string, string>): Json {
+   const result: Json = {};
+   const maxLength = Math.max(animation.length, ...Object.values(animation.animators).flatMap((animator) => animator.keyframes.map((keyframe) => keyframe.time)), 0);
+@@ -84,12 +132,19 @@ function compileAnimation(animation: IAnimation, groups: ReadonlyMap<string, str
+     result.loop = true;
+   }
+   if (animation.length) result.animation_length = roundTime(animation.length);
++  if (animation.override) result.override_previous_animation = true;
++  for (const field of ["anim_time_update", "blend_weight", "start_delay", "loop_delay"]) {
++    if (animation[field] && (field !== "loop_delay" || result.loop)) result[field] = exportMolang(animation[field]);
++  }
+ 
+   const bones: Json = Object.create(null) as Json;
++  const effects: Json = {};
+   for (const [uuid, animator] of Object.entries(animation.animators)) {
+-    if (animator.type !== "bone" || animator.keyframes.length === 0) continue;
++    if (animator.type === "effect") Object.assign(effects, compileEffectTrack(animator, animation.snapping));
++    if (animator.type !== "bone" || (animator.keyframes.length === 0 && !animator.rotation_global)) continue;
+     const boneName = groups.get(uuid) ?? animator.name;
+-    const bone: Json = {};
++    // Bedrock ignores relative_to on a bone whose rotation is exactly zero, so Blockbench writes 0.01.
++    const bone: Json = animator.rotation_global ? { relative_to: { rotation: "entity" }, rotation: [0, 0, 0.01] } : {};
+     for (const channel of CHANNELS) {
+       const keys = animator.keyframes
+         .filter((keyframe) => keyframe.channel === channel)
+@@ -97,14 +152,16 @@ function compileAnimation(animation: IAnimation, groups: ReadonlyMap<string, str
+       if (keys.length === 0) continue;
+       const values: Json = {};
+       keys.forEach((keyframe, index) => {
+-        values[timecode(keyframe.time, animation.snapping)] = compileKeyframe(keyframe, channel, keys[index - 1]);
++        const value = compileKeyframe(keyframe, channel, keys[index - 1]);
++        const isZero = Array.isArray(value) && value.every((axis) => Number(axis) === 0);
++        values[timecode(keyframe.time, animation.snapping)] = animator.rotation_global && channel === "rotation" && isZero ? [0, 0, 0.01] : value;
+       });
+-      bone[channel] = values;
++      bone[channel] = compressChannel(values, keys, channel);
+     }
+     if (Object.keys(bone).length > 0) bones[boneName] = bone;
+   }
+   if (Object.keys(bones).length > 0) result.bones = bones;
+-  return result;
++  return { ...result, ...effects };
+ }
+ 
+ /**
+diff --git a/headless/server.ts b/headless/server.ts
+index c5642be..cf62ed7 100644
+--- a/headless/server.ts
++++ b/headless/server.ts
+@@ -36,7 +36,7 @@ const INSTRUCTIONS = [
+   "Every read returns a revision; pass it as expected_revision when writing so another agent's edits are never overwritten silently.",
+   "Files open in Blockbench do not reload automatically; reopen them after headless edits, and do not edit the same file in both at once.",
+   "Write results carry web_app links that open the model in the Blockbench web app (the file travels in the URL, nothing is uploaded): put web_app.url in your reply to the user, or geometry_url and launcher.file_url when the full URL is too long. bbmodel_web_url makes one for any file.",
+-  "Existing Bedrock models: bbmodel_import_bedrock_geometry turns a .geo.json and its PNGs, as paths or sent inline, into a .bbmodel to edit and render; bbmodel_export_bedrock_geometry turns it back.",
++  "Existing Bedrock models: bbmodel_import_bedrock_geometry turns a .geo.json and its PNGs, as paths or sent inline, into a .bbmodel to edit and render, and bbmodel_import_bedrock_animation adds its animations; the bbmodel_export_bedrock_* tools turn them back.",
+   "Particle effects: bbmodel_particle_effect writes a Bedrock particle file from a preset or design knobs, bbmodel_edit add_locator and set_particle_keyframe place it on an animation, and bbmodel_particle_pack delivers the used effects to a resource pack.",
+   "blockbench_launch starts the Blockbench desktop app with a file, or opens it in the running app.",
+ ].join(" ");
+diff --git a/headless/tools/bedrock-import.ts b/headless/tools/bedrock-import.ts
+index 8407699..09f6dcd 100644
+--- a/headless/tools/bedrock-import.ts
++++ b/headless/tools/bedrock-import.ts
+@@ -13,8 +13,9 @@ import { z } from "zod";
+ import { webAppField } from "../app/web-link";
+ import { readJsonArgument } from "../document/json";
+ import { applyOperations, operationSchema, stampAiUsage } from "../edit/operations";
++import { importBedrockAnimations } from "../formats/bedrock-animation-import";
+ import { importBedrockGeometry } from "../formats/bedrock-import";
+-import { defineTool, type IRegistrableTool } from "../tool";
++import { defineTool, fileParam, type IRegistrableTool, revisionParam } from "../tool";
+ import { readTexture } from "./edit";
+ 
+ const geometryTool = defineTool({
+@@ -62,5 +63,37 @@ const geometryTool = defineTool({
+   },
+ });
+ 
++const animationTool = defineTool({
++  name: "bbmodel_import_bedrock_animation",
++  title: "Import Bedrock Animation",
++  description:
++    "Adds the clips of a Minecraft Bedrock animation file to a .bbmodel, porting Blockbench's Bedrock animation import: keyframes with Molang, pre/post, step and catmullrom, loop modes, sound, particle and timeline effects. Send the file as a workspace path or as inline JSON text. Bones are matched by name. bbmodel_export_bedrock_animation turns the clips back into the same animation. Animation controllers are not supported.",
++  parameters: {
++    file: fileParam,
++    expected_revision: revisionParam,
++    animation: z.string().min(1).describe("Path to an animation .json file inside the workspace, or the animation JSON itself as a string."),
++    animations: z.array(z.string().min(1)).default([]).describe("Names of the clips to import; defaults to all in the file."),
++    overwrite: z.boolean().default(false).describe("Replace clips that have the same name; otherwise the import fails."),
++  },
++  readOnly: false,
++  destructive: true,
++  async execute({ file, expected_revision, animation, animations, overwrite }, context) {
++    const { json } = await readJsonArgument(context.store, animation, "animation");
++    const written = await context.store.update(file, expected_revision, ({ doc }) => {
++      const result = importBedrockAnimations(doc, json, { animations, overwrite });
++      const stamped = context.aiDisclosure ? stampAiUsage(result.doc, context.clientName()) : result.doc;
++      return { doc: stamped, result: { ...result, doc: stamped } };
++    });
++    const { doc, imported, notes } = written.result;
++    return {
++      path: written.path,
++      revision: written.revision,
++      animations: imported.map(({ uuid, name, length, loop, animators }) => ({ uuid, name, length, loop, keyframes: Object.values(animators).reduce((sum, animator) => sum + animator.keyframes.length, 0) })),
++      notes: [...written.notes, ...notes],
++      ...(await webAppField(doc, written.path, context.webApp)),
++    };
++  },
++});
++
+ /** Bedrock import tools. */
+-export const bedrockImportTools: readonly IRegistrableTool[] = [geometryTool];
++export const bedrockImportTools: readonly IRegistrableTool[] = [geometryTool, animationTool];

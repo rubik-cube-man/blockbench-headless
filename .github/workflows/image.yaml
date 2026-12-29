@@ -30,6 +30,10 @@ jobs:
           context: .
           file: Containerfile
           platforms: linux/amd64
+          load: true
+          tags: blockbench-headless:pr
+      - name: Smoke test
+        run: test/smoke.sh blockbench-headless:pr
 
   publish:
     if: github.event_name == 'push'
