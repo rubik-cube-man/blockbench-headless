@@ -28,7 +28,7 @@ RUN tar -xzf /tmp/plugin.tar.gz --strip-components=1 \
     done
 
 # Render limits in pixels: the width and height of a render, and of each contact sheet view.
-ARG MAX_RENDER_PX=1024
+ARG MAX_RENDER_PX=512
 ARG MAX_SHEET_PX=512
 RUN set -eu; \
     for limit in "MAX_RENDER_PX=$MAX_RENDER_PX" "MAX_SHEET_PX=$MAX_SHEET_PX"; do \

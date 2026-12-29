@@ -51,7 +51,7 @@ The server does not need to see the repository. Every file can travel inside the
    ```
 
    Read `skipped` and `notes` in the result. They list what an export will not give back.
-2. **Edit and look.** Use `bbmodel_edit`, then `bbmodel_render` or `bbmodel_contact_sheet`. Renders go up to 1024 px, and each contact sheet view up to 512 px. 512 px is usually enough to judge a model.
+2. **Edit and look.** Use `bbmodel_edit`, then `bbmodel_render` or `bbmodel_contact_sheet`. Every image is at most 512 x 512 px, which is usually enough to judge a model. Use another `view` to see more.
 3. **Take the results back** and write them to the repository:
    - `bbmodel_export_bedrock_geometry` and `bbmodel_export_bedrock_animation` return the JSON. If you also pass `output`, add `return_content: true`.
    - `bbmodel_export_texture` returns a texture as a PNG data URL. It is only needed if you changed the texture.
@@ -105,7 +105,7 @@ readinessProbe:
 
 ## Limits
 
-**Renders are limited to 1024 x 1024 pixels**, and each contact sheet view to 512 x 512. A larger request fails with an error that names the limit. To change the limits, build the image with other values, up to 4096:
+**Renders are limited to 512 x 512 pixels**, and so is each contact sheet view. A larger request fails with an error that names the limit. To change the limits, build the image with other values, up to 4096:
 
 ```bash
 docker buildx build --load -f Containerfile -t blockbench-headless \
@@ -116,9 +116,9 @@ Size the memory limit for the largest render. Measured with one session and 4 re
 
 | Render | Peak memory | Time |
 |---|---|---|
-| 768 x 768 | 0.6 GB | 1.3 s |
-| 1024 x 1024 | 0.7 GB | 1.3 s |
+| 512 x 512 | 0.6 GB | 1.2 s |
 | Contact sheet, 6 views of 512 x 512 | 0.6 GB | 1.7 s |
+| 1024 x 1024 (needs a custom build) | 0.7 GB | 1.3 s |
 | 2048 x 2048 (needs a custom build) | 1.4 GB | 2.2 s |
 | 4096 x 4096 (needs a custom build) | 4.3 GB | 5.9 s |
 
