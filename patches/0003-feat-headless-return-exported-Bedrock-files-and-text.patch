@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rubik-cube-man <1919557+rubik-cube-man@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:23:40 +0000
+Subject: [PATCH 3/4] feat(headless): return exported Bedrock files and
+ textures
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ headless/README.md        |  5 ++--
+ headless/document/json.ts |  8 +++++++
+ headless/server.test.ts   | 50 +++++++++++++++++++++++++++++++++++++++
+ headless/tools/convert.ts | 47 +++++++++++++++++++++++++++++-------
+ 4 files changed, 100 insertions(+), 10 deletions(-)
+
+diff --git a/headless/README.md b/headless/README.md
+index 4808fca..504d670 100644
+--- a/headless/README.md
++++ b/headless/README.md
+@@ -74,8 +74,9 @@ bun run headless/call.ts --root ./models bbmodel_edit @ops.json
+ | `bbmodel_validate` | Geometry checks: broken outliner, slivers, block-size limits, floating parts, parts passing through each other, broken left/right symmetry. `self_test` proves each check still detects its defect on this model. GeckoLib rules run for GeckoLib models. |
+ | `bbmodel_validate_animations` | Samples each clip and flags parts sinking into the ground or limbs detaching from their parent |
+ | `bbmodel_convert_legacy` | Writes a copy Blockbench 4.x can open |
+-| `bbmodel_export_bedrock_geometry` | Compiles Bedrock `.geo.json` with the same conventions as Blockbench's exporter |
+-| `bbmodel_export_bedrock_animation` | Compiles Bedrock animation JSON with Blockbench's coordinate and keyframe conventions |
++| `bbmodel_export_bedrock_geometry` | Compiles Bedrock `.geo.json` with the same conventions as Blockbench's exporter; `return_content` also returns what it writes |
++| `bbmodel_export_bedrock_animation` | Compiles Bedrock animation JSON with Blockbench's coordinate and keyframe conventions; `return_content` also returns what it writes |
++| `bbmodel_export_texture` | Returns an embedded texture as a PNG data URL, and optionally writes it to a file |
+ | `bbmodel_export_java_block`, `bbmodel_import_java_block` | Java Edition block/item model `.json` out and in, ported from Blockbench's Java Block/Item codec |
+ | `bbmodel_export_modded_entity` | Java entity model class from Blockbench's Modded Entity templates (Forge 1.7–1.17+, Fabric Yarn) |
+ | `bbmodel_import_bedrock_geometry`, `bbmodel_import_bedrock_animation` | Turn Bedrock geometry, textures and animations into a `.bbmodel`; files can be paths or sent inline |
+diff --git a/headless/document/json.ts b/headless/document/json.ts
+index 6803a85..2e78884 100644
+--- a/headless/document/json.ts
++++ b/headless/document/json.ts
+@@ -44,3 +44,11 @@ export async function readJsonArgument(store: ModelStore, value: string, what: s
+   if (!(await file.exists())) throw new Error(`File not found: ${path}`);
+   return { json: parseLenientJson(await file.text(), path), path };
+ }
++
++/**
++ * Rounds every number to 5 decimals, as Blockbench's `compileJSON` does, so floating-point
++ * drift such as 0.30000000000000004 stays out of exported files.
++ */
++export function roundNumbers<T>(value: T): T {
++  return JSON.parse(JSON.stringify(value, (_key, item: unknown) => (typeof item === "number" ? Math.round(item * 1e5) / 1e5 : item))) as T;
++}
+diff --git a/headless/server.test.ts b/headless/server.test.ts
+index 25adf57..c9671b3 100644
+--- a/headless/server.test.ts
++++ b/headless/server.test.ts
+@@ -126,6 +126,56 @@ describe("headless MCP server", () => {
+     await server.close();
+   });
+ 
++  test("Bedrock files go in and come back inline, without a file on the server's side", async () => {
++    const { json, call } = await connect(root, "inline");
++    const geometry = {
++      format_version: "1.12.0",
++      "minecraft:geometry": [
++        {
++          description: { identifier: "geometry.lamp", texture_width: 16, texture_height: 16, visible_bounds_width: 2, visible_bounds_height: 2, visible_bounds_offset: [0, 1, 0] },
++          bones: [{ name: "base", pivot: [0, 0, 0], cubes: [{ origin: [-4.1, 0, -4], size: [8.2, 2.3, 8], uv: [0, 0] }] }],
++        },
++        { description: { identifier: "geometry.other" }, bones: [] },
++      ],
++    };
++    const imported = await json<{ identifier: string; counts: object; textures: { uuid: string; name: string }[]; other_geometries: string[]; notes: string[] }>("bbmodel_import_bedrock_geometry", {
++      geometry: JSON.stringify(geometry),
++      textures: [ONE_PIXEL_PNG, ONE_PIXEL_PNG],
++      output: "lamp.bbmodel",
++    });
++    expect(imported).toMatchObject({ identifier: "geometry.lamp", counts: { bones: 1, cubes: 1, locators: 0 }, other_geometries: ["geometry.other"] });
++    expect(imported.textures.map((texture) => texture.name)).toEqual(["lamp.png", "lamp_2.png"]);
++    expect(imported.notes[0]).toContain("writes only this geometry");
++
++    const clip = { format_version: "1.8.0", animations: { "animation.lamp.sway": { loop: true, animation_length: 1, bones: { base: { rotation: { "0.0": [0, 0, 0], "0.5": [0, 0, 5] } } } } } };
++    const clips = await json<{ animations: { name: string; keyframes: number }[] }>("bbmodel_import_bedrock_animation", { file: "lamp.bbmodel", animation: JSON.stringify(clip) });
++    expect(clips.animations).toMatchObject([{ name: "animation.lamp.sway", keyframes: 2 }]);
++
++    // Written and returned; numbers have no floating-point drift from the from/to round trip.
++    const back = await json<{ path: string; geometry: Record<string, unknown[]> }>("bbmodel_export_bedrock_geometry", { file: "lamp.bbmodel", output: "lamp.geo.json", return_content: true });
++    expect(back.geometry["minecraft:geometry"]).toEqual([geometry["minecraft:geometry"][0]]);
++    expect(await Bun.file(back.path).json()).toEqual(back.geometry);
++    const animation = await json<{ path: string; animation: unknown }>("bbmodel_export_bedrock_animation", { file: "lamp.bbmodel", output: "lamp.animation.json", return_content: true });
++    expect([animation.animation, await Bun.file(animation.path).json()]).toEqual([clip, clip]);
++    expect(await json<object>("bbmodel_export_bedrock_geometry", { file: "lamp.bbmodel", output: "lamp.geo.json", overwrite: true })).not.toHaveProperty("geometry");
++
++    const texture = await json<object>("bbmodel_export_texture", { file: "lamp.bbmodel", texture: "lamp_2.png" });
++    expect(texture).toEqual({ uuid: imported.textures[1]?.uuid ?? "", name: "lamp_2.png", width: 1, height: 1, data_url: ONE_PIXEL_PNG });
++    const saved = await json<{ path: string }>("bbmodel_export_texture", { file: "lamp.bbmodel", texture: imported.textures[0]?.uuid, output: "lamp.png" });
++    expect(Buffer.from(await Bun.file(saved.path).arrayBuffer()).toString("base64")).toBe(ONE_PIXEL_PNG.split(",")[1] ?? "");
++    expect((await call("bbmodel_export_texture", { file: "lamp.bbmodel", texture: "nope" })).isError).toBe(true);
++
++    // The files just written also import by path, and name the model.
++    const byPath = await json<{ textures: { name: string }[] }>("bbmodel_import_bedrock_geometry", { geometry: "lamp.geo.json", textures: ["lamp.png"], output: "copy.bbmodel" });
++    expect(byPath.textures.map((entry) => entry.name)).toEqual(["lamp.png"]);
++    const refused = await call("bbmodel_import_bedrock_geometry", { geometry: "lamp.geo.json", output: "copy.bbmodel" });
++    expect(JSON.stringify(refused.content)).toContain("already exists; pass overwrite: true");
++    const broken = await call("bbmodel_import_bedrock_geometry", { geometry: '{"minecraft:geometry": [', output: "broken.bbmodel" });
++    expect(broken.isError).toBe(true);
++    const outside = await call("bbmodel_import_bedrock_geometry", { geometry: "/etc/secret.json", output: "outside.bbmodel" });
++    expect(outside.isError).toBe(true);
++  });
++
+   test("annotations disclose destructive writes and the render engine's install", async () => {
+     const { client } = await connect(root, "lister");
+     const { tools } = await client.listTools();
+diff --git a/headless/tools/convert.ts b/headless/tools/convert.ts
+index 7312304..54ad57d 100644
+--- a/headless/tools/convert.ts
++++ b/headless/tools/convert.ts
+@@ -7,8 +7,10 @@
+ import { existsSync, readFileSync } from "node:fs";
+ import { basename, isAbsolute, join } from "node:path";
+ import { z } from "zod";
++import { roundNumbers } from "../document/json";
++import { decodePngDataUrl, pngSize } from "../document/png";
+ import type { ModelStore } from "../document/store";
+-import { stampAiUsage } from "../edit/operations";
++import { resolveTexture, stampAiUsage } from "../edit/operations";
+ import { compileJavaBlockModel, importJavaBlockModel } from "../formats/java-block";
+ import { JAVA_BLOCK_VERSIONS } from "../formats/java-block-shared";
+ import { buildWebAppFileLinks, type IWebAppOptions, linkOrNote, webAppField } from "../app/web-link";
+@@ -20,6 +22,8 @@ import { defineTool, fileParam, type IRegistrableTool } from "../tool";
+ 
+ const outputParam = z.string().min(1).describe("Output path inside the workspace.");
+ 
++const returnContentParam = z.boolean().default(false).describe("Also return the JSON when output is given, for callers that cannot read this server's files.");
++
+ /** Web-app links for compiled geometry, or nothing when links are off. */
+ const geometryLinks = async (text: string, name: string, options: IWebAppOptions, key: string) =>
+   options.enabled ? { web_app: await linkOrNote(buildWebAppFileLinks(text, name, options, key)) } : {};
+@@ -51,19 +55,21 @@ const bedrockTool = defineTool({
+     output: outputParam.optional().describe("Output .json path inside the workspace; omit to return the geometry inline."),
+     identifier: z.string().optional().describe("Geometry identifier; defaults to the model identifier or name."),
+     visible_bounds: z.boolean().default(true),
++    return_content: returnContentParam,
+     overwrite: z.boolean().default(false),
+   },
+   readOnly: false,
+   destructive: true,
+-  async execute({ file, output, identifier, visible_bounds, overwrite }, { store, webApp }) {
++  async execute({ file, output, identifier, visible_bounds, return_content, overwrite }, { store, webApp }) {
+     const { doc, path: source } = await store.read(file);
+-    const { geometry, skipped } = compileBedrockGeometry(doc, { identifier, visibleBounds: visible_bounds });
++    const compiled = compileBedrockGeometry(doc, { identifier, visibleBounds: visible_bounds });
++    const { geometry, skipped } = { ...compiled, geometry: roundNumbers(compiled.geometry) };
+     const text = JSON.stringify(geometry, null, "\t");
+     if (output === undefined) return { geometry, skipped, ...(await geometryLinks(text, `${basename(source, ".bbmodel")}.geo.json`, webApp, source)) };
+     const target = store.resolvePath(output, [".json"]);
+     await store.writeFile(target, text, overwrite);
+     // Links come after the write, so a refused output path leaves no launcher behind.
+-    return { path: target, skipped, ...(await geometryLinks(text, basename(target), webApp, target)) };
++    return { path: target, skipped, ...(return_content ? { geometry } : {}), ...(await geometryLinks(text, basename(target), webApp, target)) };
+   },
+ });
+ 
+@@ -76,17 +82,42 @@ const bedrockAnimationTool = defineTool({
+     file: fileParam,
+     output: outputParam.optional().describe("Output .json path inside the workspace; omit to return the animation JSON inline."),
+     animations: z.array(z.string().min(1)).default([]).describe("Animation names or UUIDs; defaults to all animations."),
++    return_content: returnContentParam,
+     overwrite: z.boolean().default(false),
+   },
+   readOnly: false,
+   destructive: true,
+-  async execute({ file, output, animations, overwrite }, { store }) {
++  async execute({ file, output, animations, return_content, overwrite }, { store }) {
+     const { doc } = await store.read(file);
+-    const { animation, names } = compileBedrockAnimations(doc, { animations });
++    const compiled = compileBedrockAnimations(doc, { animations });
++    const { animation, names } = { ...compiled, animation: roundNumbers(compiled.animation) };
+     if (output === undefined) return animation;
+     const target = store.resolvePath(output, [".json"]);
+     await store.writeFile(target, JSON.stringify(animation, null, "\t"), overwrite);
+-    return { path: target, animations: names };
++    return { path: target, animations: names, ...(return_content ? { animation } : {}) };
++  },
++});
++
++const textureExportTool = defineTool({
++  name: "bbmodel_export_texture",
++  title: "Export Texture",
++  description: "Returns a texture embedded in a .bbmodel as a PNG data URL, byte for byte as the model holds it, and optionally writes it to a .png file.",
++  parameters: {
++    file: fileParam,
++    texture: z.string().min(1).describe("Texture name or UUID."),
++    output: outputParam.optional().describe("Output .png path inside the workspace; omit to only return the data URL."),
++    overwrite: z.boolean().default(false),
++  },
++  readOnly: false,
++  destructive: true,
++  async execute({ file, texture: reference, output, overwrite }, { store }) {
++    const { doc } = await store.read(file);
++    const texture = doc.textures[resolveTexture(doc, reference)];
++    if (!texture?.source?.startsWith("data:")) throw new Error(`Texture "${reference}" is not embedded in the model; it links to ${texture?.path || "no file"}.`);
++    const bytes = decodePngDataUrl(texture.source);
++    const target = output === undefined ? undefined : store.resolvePath(output, [".png"]);
++    if (target !== undefined) await store.writeFile(target, bytes, overwrite);
++    return { uuid: texture.uuid, name: texture.name, ...pngSize(bytes), ...(target === undefined ? {} : { path: target }), data_url: texture.source };
+   },
+ });
+ 
+@@ -200,4 +231,4 @@ const javaImportTool = defineTool({
+ });
+ 
+ /** Conversion tools. */
+-export const convertTools: readonly IRegistrableTool[] = [legacyTool, bedrockTool, bedrockAnimationTool, javaExportTool, javaImportTool, moddedEntityTool];
++export const convertTools: readonly IRegistrableTool[] = [legacyTool, bedrockTool, bedrockAnimationTool, textureExportTool, javaExportTool, javaImportTool, moddedEntityTool];

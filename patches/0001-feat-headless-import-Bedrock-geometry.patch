@@ -1,0 +1,707 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rubik-cube-man <1919557+rubik-cube-man@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:20:14 +0000
+Subject: [PATCH 1/4] feat(headless): import Bedrock geometry
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ headless/document/json.ts               |  46 +++
+ headless/formats/bedrock-import.test.ts | 131 +++++++++
+ headless/formats/bedrock-import.ts      | 353 ++++++++++++++++++++++++
+ headless/server.ts                      |   4 +-
+ headless/tools/bedrock-import.ts        |  66 +++++
+ headless/tools/edit.ts                  |  20 +-
+ 6 files changed, 612 insertions(+), 8 deletions(-)
+ create mode 100644 headless/document/json.ts
+ create mode 100644 headless/formats/bedrock-import.test.ts
+ create mode 100644 headless/formats/bedrock-import.ts
+ create mode 100644 headless/tools/bedrock-import.ts
+
+diff --git a/headless/document/json.ts b/headless/document/json.ts
+new file mode 100644
+index 0000000..6803a85
+--- /dev/null
++++ b/headless/document/json.ts
+@@ -0,0 +1,46 @@
++/**
++ * Reads JSON the way Blockbench's `autoParseJSON` (js/util/json.ts) does: a byte
++ * order mark, comments and trailing commas are accepted, because Bedrock packs
++ * are often edited by hand.
++ *
++ * @module
++ */
++
++import type { ModelStore } from "./store";
++
++/** JSON text starts with `{`, or with a comment before it; a path does neither. */
++const INLINE_JSON = /^\uFEFF?\s*(\{|\/\/|\/\*)/;
++
++/** JSON given to a tool, and the file it came from when it was a path. */
++export interface IJsonArgument {
++  json: unknown;
++  path: string | undefined;
++}
++
++/**
++ * Parses JSON text, allowing comments and trailing commas.
++ *
++ * @param what - Names the text in the error message.
++ * @throws Error when the text is not JSON.
++ */
++export function parseLenientJson(text: string, what: string): unknown {
++  const clean = text.replace(/^\uFEFF/, "");
++  try {
++    return JSON.parse(clean);
++  } catch {
++    try {
++      return Bun.JSONC.parse(clean);
++    } catch (error) {
++      throw new Error(`${what} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
++    }
++  }
++}
++
++/** Reads a tool argument that is either a workspace path to a `.json` file or the JSON text itself. */
++export async function readJsonArgument(store: ModelStore, value: string, what: string): Promise<IJsonArgument> {
++  if (INLINE_JSON.test(value)) return { json: parseLenientJson(value, what), path: undefined };
++  const path = store.resolvePath(value, [".json"]);
++  const file = Bun.file(path);
++  if (!(await file.exists())) throw new Error(`File not found: ${path}`);
++  return { json: parseLenientJson(await file.text(), path), path };
++}
+diff --git a/headless/formats/bedrock-import.test.ts b/headless/formats/bedrock-import.test.ts
+new file mode 100644
+index 0000000..c7b48e2
+--- /dev/null
++++ b/headless/formats/bedrock-import.test.ts
+@@ -0,0 +1,131 @@
++import { describe, expect, test } from "bun:test";
++import { applyOperations, operationSchema } from "../edit/operations";
++import { creatureModel } from "../test-fixtures";
++import { emptyModel } from "../tools/edit";
++import { compileBedrockGeometry } from "./bedrock";
++import { importBedrockGeometry } from "./bedrock-import";
++
++/** JSON round trip, the way a file on disk would come back. */
++const asJson = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
++const exported = (doc: Parameters<typeof compileBedrockGeometry>[0]): unknown => asJson(compileBedrockGeometry(doc).geometry);
++
++/** A geometry with every feature that has a place in a .bbmodel, written the way the exporter writes it. */
++const FEATURES = {
++  format_version: "1.16.0",
++  "minecraft:geometry": [
++    {
++      description: { identifier: "geometry.features", texture_width: 64, texture_height: 32, visible_bounds_width: 4, visible_bounds_height: 5, visible_bounds_offset: [0, 1.5, 0] },
++      bones: [
++        { name: "root", pivot: [0, 0, 0] },
++        {
++          name: "Body.main",
++          parent: "root",
++          pivot: [1, 6, -2],
++          rotation: [10, -20, 30],
++          binding: "q.item_slot_to_bone_name(c.item_slot)",
++          cubes: [
++            { origin: [-4, 6, -6], size: [8, 6, 12], uv: [0, 0] },
++            { origin: [-4, 0, -6], size: [2, 6, 2], inflate: 0.25, uv: [8, 4], mirror: true },
++            { origin: [1, 2, 3], size: [1.5, 2, 3], pivot: [2, 3, 4], rotation: [15, -22.5, 45], uv: [16, 0] },
++          ],
++          locators: { lead: [1, 2, 3], hand: { offset: [4, 5, 6], rotation: [10, 20, 30] }, still: { offset: [0, 1, 0], rotation: [0, 0, 0], ignore_inherited_scale: true } },
++        },
++        {
++          name: "faces",
++          parent: "Body.main",
++          pivot: [0, 10, 0],
++          cubes: [
++            {
++              origin: [0, 10, 0],
++              size: [4, 2, 6],
++              uv: {
++                north: { uv: [0, 0], uv_size: [4, 2] },
++                east: { uv: [4, 0], uv_size: [6, 2], uv_rotation: 90 },
++                west: { uv: [10, 2], uv_size: [-6, 2], material_instance: "glow" },
++                up: { uv: [4, 8], uv_size: [-4, -6] },
++                down: { uv: [0, 8], uv_size: [4, 6] },
++              },
++            },
++          ],
++        },
++      ],
++    },
++  ],
++};
++
++describe("importBedrockGeometry (port of Blockbench's bedrock codec)", () => {
++  test("every supported feature comes back unchanged", () => {
++    const { doc, identifier, skipped, notes } = importBedrockGeometry(FEATURES, { texture: 0 });
++    expect(identifier).toBe("geometry.features");
++    expect(skipped).toEqual([]);
++    expect(notes).toEqual(["Faces use the material instances glow. All faces got the first texture; use bbmodel_edit assign_texture to change some."]);
++    const again = exported(doc) as typeof FEATURES;
++    expect(again["minecraft:geometry"]).toEqual(FEATURES["minecraft:geometry"]);
++  });
++
++  test("mirrors X, negates X and Y rotation, and un-flips up/down UVs", () => {
++    const { doc } = importBedrockGeometry(FEATURES, { texture: 0 });
++    const body = doc.groups.find((group) => group.name === "Body.main");
++    expect(body).toMatchObject({ origin: [-1, 6, -2], rotation: [-10, 20, 30] });
++    expect(doc.elements[2]).toMatchObject({ from: [-2.5, 2, 3], to: [-1, 4, 6], origin: [-2, 3, 4], rotation: [-15, 22.5, 45], box_uv: true, uv_offset: [16, 0] });
++    const faces = doc.elements.find((element) => element.name === "faces") as { faces: Record<string, { uv: number[]; texture?: number | null }> };
++    expect(faces.faces.up).toMatchObject({ uv: [0, 2, 4, 8], texture: 0 });
++    expect(faces.faces.south).toEqual({ uv: [0, 0, 0, 0], texture: null });
++  });
++
++  test("models built with bbmodel_edit survive export, import and export", () => {
++    const free = creatureModel();
++    const boxUv = applyOperations(emptyModel("bedrock", "box", true, { width: 64, height: 64 }), operationSchema.array().parse([
++      { op: "add_group", name: "arm", origin: [5, 10, 1], rotation: [5, 10, 15] },
++      { op: "add_cube", name: "upper", from: [4, 4, 0], to: [6.5, 10, 2], parent: "arm", uv_offset: [12, 20], inflate: 0.3 },
++      { op: "add_group", name: "hand", origin: [5, 4, 1], parent: "arm" },
++      { op: "add_cube", name: "palm", from: [4, 2, 0], to: [6, 4, 2], parent: "hand", rotation: [0, 45, 0], origin: [5, 3, 1] },
++    ])).doc;
++    [free, boxUv].forEach((doc) => {
++      const first = exported(doc);
++      const back = importBedrockGeometry(first);
++      expect([back.skipped, back.notes]).toEqual([[], []]);
++      expect(exported(back.doc)).toEqual(first);
++    });
++  });
++
++  test("reads the 1.8 shape, with bone-level mirror and inflate", () => {
++    const legacy = {
++      format_version: "1.8.0",
++      "geometry.old": { texturewidth: 32, visible_bounds_width: 2, visible_bounds_height: 3, visible_bounds_offset: [0, 1, 0], bones: [{ name: "leg", pivot: [2, 12, 0], mirror: true, inflate: 0.5, neverRender: true, cubes: [{ origin: [0, 0, -2], size: [4, 12, 4], uv: [0, 16] }] }] },
++      "geometry.child:geometry.old": { bones: [] },
++    };
++    const { doc, others, notes } = importBedrockGeometry(legacy);
++    expect(doc.resolution).toEqual({ width: 32, height: 64 });
++    expect(doc.elements[0]).toMatchObject({ from: [-4, 0, -2], mirror_uv: true, inflate: 0.5 });
++    expect(others).toEqual(["geometry.child:geometry.old"]);
++    expect(notes).toEqual(["Not kept, so an export leaves them out: bone neverRender."]);
++    expect(importBedrockGeometry(legacy, { identifier: "child" }).notes).toEqual(["This geometry extends geometry.old, whose bones were not merged in."]);
++  });
++
++  test("picks geometries by identifier and explains a wrong one", () => {
++    const file = { format_version: "1.12.0", "minecraft:geometry": ["one", "two"].map((name) => ({ description: { identifier: `geometry.${name}` }, bones: [{ name }] })) };
++    expect(importBedrockGeometry(file).identifier).toBe("geometry.one");
++    expect(importBedrockGeometry(file, { identifier: "geometry.two" }).doc.groups.map((group) => group.name)).toEqual(["two"]);
++    expect(importBedrockGeometry(file, { identifier: "two" }).others).toEqual(["geometry.one"]);
++    expect(() => importBedrockGeometry(file, { identifier: "three" })).toThrow('No geometry named "three". This file has: geometry.one, geometry.two.');
++    expect(() => importBedrockGeometry({ elements: [] })).toThrow("No Bedrock geometry found");
++  });
++
++  test("reports odd bones instead of dropping them", () => {
++    const bones = [
++      { name: "a", parent: "b" },
++      { name: "b", parent: "a" },
++      { name: "lost", parent: "gone" },
++      { name: "Arm", poly_mesh: {} },
++      { name: "arm", cubes: [{ origin: [0, 0, 0], size: [1, 2, 3], mirror: true, uv: { north: { uv: [5, 6] } } }] },
++    ];
++    const { doc, skipped, notes } = importBedrockGeometry({ "minecraft:geometry": [{ description: { identifier: "geometry.odd" }, bones }] });
++    expect(doc.groups.map((group) => group.name)).toEqual(["a", "b", "lost", "Arm", "arm2"]);
++    expect(doc.outliner).toHaveLength(4);
++    expect(skipped).toEqual(["Arm: poly_mesh"]);
++    expect(notes).toHaveLength(4);
++    expect(notes[3]).toStartWith("1 cube(s) set mirror but have per-face UV");
++    expect(doc.elements[0]).toMatchObject({ faces: { north: { uv: [5, 6, 6, 8] } } });
++  });
++});
+diff --git a/headless/formats/bedrock-import.ts b/headless/formats/bedrock-import.ts
+new file mode 100644
+index 0000000..cabc4eb
+--- /dev/null
++++ b/headless/formats/bedrock-import.ts
+@@ -0,0 +1,353 @@
++/**
++ * Bedrock geometry (`.geo.json`) importer for `.bbmodel` documents, the reverse
++ * of `./bedrock`.
++ *
++ * Ported from Blockbench (https://github.com/JannisX11/blockbench, GPL-3.0, by
++ * JannisX11 and contributors): `parseCube`, `parseBone` and `parseGeometry` in
++ * js/formats/bedrock/bedrock.js for format_version 1.12 and later, and
++ * `parseGeometry` in js/formats/bedrock/bedrock_old.js for 1.8 and 1.10.
++ *
++ * Differences from Blockbench, all so that an export gives the file back:
++ *
++ * - Bone names keep every character. Blockbench removes those outside `\w.-`,
++ *   which would break animations that name the bone.
++ * - A face without `uv_size` gets the size of that face. Blockbench runs its auto
++ *   UV over the whole cube, which also replaces the sizes of its other faces.
++ * - Fields a `.bbmodel` has no place for are listed in `notes`.
++ *
++ * Not ported: `item_display_transforms`. `poly_mesh` is listed in `skipped`;
++ * Blockbench cannot read it either.
++ *
++ * @module
++ */
++
++import { z } from "zod";
++import { CUBE_FACES, type CubeFaceName, type IBBModel, type ICube, type ICubeFace, type IElement, type IGroup, type IOutlinerGroupRef, type UvRect, type Vec2, vec2Schema, type Vec3, vec3Schema } from "../document/schema";
++import { refreshBoxUv } from "../edit/operations";
++import { emptyModel } from "../tools/edit";
++
++/** Import options. */
++export interface IBedrockImportOptions {
++  /** Geometry to import, with or without `geometry.`; defaults to the first in the file. */
++  identifier?: string;
++  /** Blockbench format ID of the new model (default `bedrock`). */
++  format?: string;
++  /** Model name; defaults to the geometry's identifier. */
++  name?: string;
++  /** Index of the texture to put on every face; omit for no texture. */
++  texture?: number;
++}
++
++/** An imported document plus what an export would not give back. */
++export interface IBedrockImportResult {
++  doc: IBBModel;
++  /** Identifier of the imported geometry. */
++  identifier: string;
++  /** Identifiers of the other geometries in the file. */
++  others: string[];
++  /** Parts that were not imported. */
++  skipped: string[];
++  notes: string[];
++}
++
++const faceSchema = z.object({ uv: vec2Schema, uv_size: vec2Schema.optional(), uv_rotation: z.number().optional(), material_instance: z.string().optional() }).passthrough();
++
++const faceMapSchema = z.object({ north: faceSchema, east: faceSchema, south: faceSchema, west: faceSchema, up: faceSchema, down: faceSchema }).partial();
++
++const cubeSchema = z
++  .object({
++    name: z.string().optional(),
++    origin: vec3Schema.default([0, 0, 0]),
++    size: vec3Schema.default([0, 0, 0]),
++    pivot: vec3Schema.optional(),
++    rotation: vec3Schema.optional(),
++    inflate: z.number().optional(),
++    mirror: z.boolean().optional(),
++    uv: z.union([vec2Schema, faceMapSchema]).optional(),
++  })
++  .passthrough();
++
++const locatorSchema = z.union([vec3Schema, z.object({ offset: vec3Schema.default([0, 0, 0]), rotation: vec3Schema.optional(), ignore_inherited_scale: z.boolean().optional() }).passthrough()]);
++
++const textureMeshSchema = z
++  .object({ texture: z.string().default(""), position: vec3Schema.default([0, 0, 0]), rotation: vec3Schema.default([0, 0, 0]), local_pivot: vec3Schema.default([0, 0, 0]), scale: vec3Schema.default([1, 1, 1]) })
++  .passthrough();
++
++const boneSchema = z
++  .object({
++    name: z.string(),
++    parent: z.string().optional(),
++    pivot: vec3Schema.default([0, 0, 0]),
++    rotation: vec3Schema.default([0, 0, 0]),
++    mirror: z.boolean().optional(),
++    inflate: z.number().optional(),
++    reset: z.boolean().optional(),
++    material: z.string().optional(),
++    binding: z.string().optional(),
++    cubes: z.array(cubeSchema).default([]),
++    locators: z.record(z.string(), locatorSchema).default({}),
++    texture_meshes: z.array(textureMeshSchema).default([]),
++    poly_mesh: z.unknown().optional(),
++  })
++  .passthrough();
++
++const descriptionSchema = z
++  .object({
++    identifier: z.string().default(""),
++    texture_width: z.number().positive().optional(),
++    texture_height: z.number().positive().optional(),
++    visible_bounds_width: z.number().optional(),
++    visible_bounds_height: z.number().optional(),
++    visible_bounds_offset: z.array(z.number()).optional(),
++  })
++  .passthrough();
++
++const geometrySchema = z.object({ description: descriptionSchema, bones: z.array(boneSchema).default([]) }).passthrough();
++
++type Bone = z.infer<typeof boneSchema>;
++type Cube = z.infer<typeof cubeSchema>;
++type Face = z.infer<typeof faceSchema>;
++type Geometry = z.infer<typeof geometrySchema>;
++type Json = Record<string, unknown>;
++
++const isJson = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
++const plainId = (identifier: string): string => identifier.replace(/^geometry\./, "");
++
++/** Marker colors Blockbench cycles through for new bones. */
++const MARKER_COLORS = 8;
++
++/** Negation without -0, which would show up in comparisons. */
++const negate = (value: number): number => (value === 0 ? 0 : -value);
++const mirrorPoint = ([x, y, z]: Vec3): Vec3 => [negate(x), y, z];
++const mirrorRotation = ([x, y, z]: Vec3): Vec3 => [negate(x), negate(y), z];
++
++/** Every geometry in the file, in the 1.12 shape: `minecraft:geometry` entries, or the `geometry.*` keys of 1.8 and 1.10. */
++function listGeometries(json: unknown): Json[] {
++  if (!isJson(json)) return [];
++  const modern = json["minecraft:geometry"];
++  if (modern !== undefined) return (Array.isArray(modern) ? modern : [modern]).filter(isJson).map((geometry) => ({ ...geometry, description: geometry.description ?? {} }));
++  return Object.entries(json).flatMap(([identifier, value]): Json[] => {
++    if (!identifier.startsWith("geometry.") || !isJson(value)) return [];
++    const { texturewidth, textureheight, visible_bounds_width, visible_bounds_height, visible_bounds_offset, ...rest } = value;
++    const description = { identifier, texture_width: texturewidth ?? 64, texture_height: textureheight ?? 64, visible_bounds_width, visible_bounds_height, visible_bounds_offset };
++    return [{ ...rest, description }];
++  });
++}
++
++/** Keeps the bone names unique the way Blockbench's `createUniqueName` does: compared without case, numbered from 2. */
++function uniqueName(name: string, taken: ReadonlySet<string>): string {
++  if (!taken.has(name.toLowerCase())) return name;
++  const stem = name.replace(/\d+$/, "").replace(/\s+/g, "_");
++  const first = /\D0$/.test(name) ? 1 : 2;
++  const number = Array.from({ length: taken.size + 1 }, (_, i) => first + i).find((n) => !taken.has(`${stem}${n}`.toLowerCase()));
++  return `${stem}${number}`;
++}
++
++/** Width and height of a cube face, the UV size Bedrock uses when a face has none. */
++function faceSize(face: CubeFaceName, [x, y, z]: Vec3): Vec2 {
++  if (face === "up" || face === "down") return [x, z];
++  return face === "north" || face === "south" ? [x, y] : [z, y];
++}
++
++function importFace(key: CubeFaceName, face: Face | undefined, size: Vec3, texture: number | undefined): ICubeFace {
++  if (!face) return { uv: [0, 0, 0, 0], texture: null };
++  const [u, v] = face.uv;
++  const [w, h] = face.uv_size ?? faceSize(key, size);
++  // Bedrock stores up and down from the opposite corner.
++  const uv: UvRect = key === "up" || key === "down" ? [u + w, v + h, u, v] : [u, v, u + w, v + h];
++  return {
++    uv,
++    ...(texture === undefined ? {} : { texture }),
++    ...(face.uv_rotation ? { rotation: face.uv_rotation } : {}),
++    ...(face.material_instance ? { material_name: face.material_instance } : {}),
++  };
++}
++
++function importCube(cube: Cube, bone: Bone, color: number, texture: number | undefined, meta: IBBModel["meta"]): ICube {
++  const { size, uv = [0, 0] } = cube;
++  const boxUv = Array.isArray(uv);
++  const from: Vec3 = [negate(cube.origin[0] + size[0]), cube.origin[1], cube.origin[2]];
++  const inflate = cube.inflate ?? bone.inflate;
++  const mirror = cube.mirror ?? bone.mirror ?? false;
++  const faces = CUBE_FACES.map((key) => [key, boxUv ? { uv: [0, 0, 0, 0], ...(texture === undefined ? {} : { texture }) } : importFace(key, uv[key], size, texture)]);
++  return refreshBoxUv(
++    {
++      name: cube.name ?? bone.name,
++      box_uv: boxUv,
++      rescale: false,
++      locked: false,
++      light_emission: 0,
++      render_order: "default",
++      allow_mirror_modeling: true,
++      from,
++      to: [from[0] + size[0], from[1] + size[1], from[2] + size[2]],
++      autouv: 0,
++      color,
++      origin: mirrorPoint(cube.pivot ?? [0, 0, 0]),
++      ...(cube.rotation?.some((angle) => angle !== 0) ? { rotation: mirrorRotation(cube.rotation) } : {}),
++      ...(inflate ? { inflate } : {}),
++      ...(boxUv ? { uv_offset: [uv[0], uv[1]] } : {}),
++      ...(mirror ? { mirror_uv: true } : {}),
++      faces: Object.fromEntries(faces) as ICube["faces"],
++      type: "cube",
++      uuid: crypto.randomUUID(),
++    },
++    meta,
++  );
++}
++
++/** A bone's locators. Blockbench writes null objects as plain offsets with a `_null_` prefix. */
++function importLocators(locators: Bone["locators"]): IElement[] {
++  const shared = { visibility: true, locked: false };
++  return Object.entries(locators).map(([name, locator]): IElement => {
++    const uuid = crypto.randomUUID();
++    if (Array.isArray(locator) && name.startsWith("_null_")) return { ...shared, name: name.slice(6), position: mirrorPoint(locator), uuid, type: "null_object" };
++    const { offset, rotation = [0, 0, 0], ignore_inherited_scale = false } = Array.isArray(locator) ? { offset: locator } : locator;
++    return { ...shared, name, position: mirrorPoint(offset), rotation: mirrorRotation(rotation), ignore_inherited_scale, uuid, type: "locator" };
++  });
++}
++
++function importTextureMeshes(bone: Bone): IElement[] {
++  return bone.texture_meshes.map((mesh) => ({
++    name: "texture_mesh",
++    texture_name: mesh.texture,
++    origin: [negate(mesh.position[0]), bone.pivot[1] - mesh.position[1], mesh.position[2]],
++    local_pivot: [mesh.local_pivot[0], mesh.local_pivot[1], negate(mesh.local_pivot[2])],
++    rotation: mirrorRotation(mesh.rotation),
++    scale: mesh.scale,
++    visibility: true,
++    locked: false,
++    uuid: crypto.randomUUID(),
++    type: "texture_mesh",
++  }));
++}
++
++/** Index of each bone's parent, found without case like Blockbench: the last one before the bone, else the last in the file. */
++function parentIndexes(bones: readonly Bone[]): { parents: (number | undefined)[]; notes: string[] } {
++  const notes: string[] = [];
++  const parents = bones.map((bone, index): number | undefined => {
++    if (bone.parent === undefined) return undefined;
++    const name = bone.parent.toLowerCase();
++    const isParent = (other: Bone, i: number): boolean => i !== index && other.name.toLowerCase() === name;
++    const before = bones.slice(0, index).findLastIndex(isParent);
++    const found = before >= 0 ? before : bones.findLastIndex(isParent);
++    if (found >= 0) return found;
++    notes.push(`Bone ${bone.name}: its parent ${bone.parent} is not in this geometry, so the bone is at the root and an export has no parent for it.`);
++    return undefined;
++  });
++  bones.forEach((bone, index) => {
++    const seen = new Set<number>([index]);
++    for (let at = parents[index]; at !== undefined && !seen.has(at); at = parents[at]) seen.add(at);
++    const loops = parents[index] !== undefined && [...seen].some((at) => at !== index && parents[at] === index);
++    if (!loops) return;
++    parents[index] = undefined;
++    notes.push(`Bone ${bone.name}: its parents form a loop, so the bone is at the root.`);
++  });
++  return { parents, notes };
++}
++
++/** Counts the fields the importer does not read, such as `bone neverRender`. */
++function unreadFields({ description, bones, ...rest }: Geometry): string[] {
++  const counts = new Map<string, number>();
++  const count = (kind: string, value: object, known: object): void =>
++    Object.keys(value).filter((key) => !(key in known)).forEach((key) => counts.set(`${kind} ${key}`, (counts.get(`${kind} ${key}`) ?? 0) + 1));
++  count("geometry", rest, {});
++  count("description", description, descriptionSchema.shape);
++  bones.forEach((bone) => {
++    count("bone", bone, boneSchema.shape);
++    bone.cubes.forEach((cube) => {
++      count("cube", cube, cubeSchema.shape);
++      if (cube.uv && !Array.isArray(cube.uv)) Object.values(cube.uv).forEach((face) => count("face", face, faceSchema.shape));
++    });
++  });
++  return [...counts].map(([field, times]) => (times === 1 ? field : `${field} (${times} times)`));
++}
++
++/**
++ * Converts one Bedrock geometry to a 5.0 `.bbmodel` document.
++ *
++ * @param json - A parsed `.geo.json` file of any format_version.
++ * @throws Error when the file has no geometry, `identifier` matches none, or a field has the wrong type.
++ */
++export function importBedrockGeometry(json: unknown, options: IBedrockImportOptions = {}): IBedrockImportResult {
++  const geometries = listGeometries(json).map((geometry) => ({ geometry, id: z.object({ identifier: z.string().default("") }).parse(geometry.description).identifier }));
++  const wanted = options.identifier === undefined ? undefined : plainId(options.identifier);
++  // 1.8 files name a geometry's parent after a colon: geometry.zombie:geometry.humanoid.
++  const chosen = wanted === undefined ? geometries[0] : geometries.find(({ id }) => plainId(id) === wanted || plainId(id).split(":")[0] === wanted);
++  if (!chosen) {
++    if (geometries.length === 0) throw new Error('No Bedrock geometry found: expected "minecraft:geometry" (1.12 and later) or a "geometry.<name>" key (1.8 and 1.10).');
++    throw new Error(`No geometry named "${options.identifier}". This file has: ${geometries.map(({ id }) => id).join(", ")}.`);
++  }
++  const geometry = geometrySchema.parse(chosen.geometry);
++  const { description, bones } = geometry;
++  const [name = "", inherited] = plainId(chosen.id).split(":");
++
++  const cubes = bones.flatMap((bone) => bone.cubes);
++  const isBoxUv = (cube: Cube): boolean => cube.uv === undefined || Array.isArray(cube.uv);
++  const base = emptyModel(options.format ?? "bedrock", options.name ?? name, cubes.filter(isBoxUv).length > cubes.length / 2, {
++    width: description.texture_width ?? 16,
++    height: description.texture_height ?? 16,
++  });
++
++  const taken = new Set<string>();
++  const parts = bones.map((bone, index) => {
++    const boneName = uniqueName(bone.name, taken);
++    taken.add(boneName.toLowerCase());
++    const color = index % MARKER_COLORS;
++    const group: IGroup = {
++      name: boneName,
++      uuid: crypto.randomUUID(),
++      origin: mirrorPoint(bone.pivot),
++      rotation: mirrorRotation(bone.rotation),
++      export: true,
++      visibility: true,
++      mirror_uv: bone.mirror === true,
++      reset: bone.reset === true,
++      ...(bone.binding ? { bedrock_binding: bone.binding } : {}),
++      ...(bone.material ? { material: bone.material } : {}),
++      color,
++      autouv: 0,
++      shade: true,
++      locked: false,
++    };
++    const elements = [...bone.cubes.map((cube) => importCube(cube, bone, color, options.texture, base.meta)), ...importLocators(bone.locators), ...importTextureMeshes(bone)];
++    return { group, elements };
++  });
++
++  const { parents, notes: parentNotes } = parentIndexes(bones);
++  const childrenOf = (parent: number | undefined): IOutlinerGroupRef[] =>
++    parts.flatMap(({ group, elements }, index) =>
++      parents[index] === parent ? [{ uuid: group.uuid, isOpen: false, children: [...elements.map((element) => element.uuid), ...childrenOf(index)] }] : [],
++    );
++
++  const { visible_bounds_width: width, visible_bounds_height: height, visible_bounds_offset: offset } = description;
++  const hasBounds = width !== undefined && height !== undefined;
++  const renamed = parts.flatMap(({ group }, index) => (group.name === bones[index]?.name ? [] : [`${bones[index]?.name} → ${group.name}`]));
++  const unpivoted = cubes.filter((cube) => cube.pivot === undefined && cube.rotation?.some((angle) => angle !== 0)).length;
++  const materials = [...new Set(cubes.flatMap((cube) => (cube.uv && !Array.isArray(cube.uv) ? Object.values(cube.uv).flatMap((face) => face.material_instance ?? []) : [])))];
++  const mirrored = bones.flatMap((bone) => bone.cubes.filter((cube) => (cube.mirror ?? bone.mirror) && !isBoxUv(cube))).length;
++  const unread = unreadFields(geometry);
++  return {
++    doc: {
++      ...base,
++      model_identifier: name,
++      ...(hasBounds ? { visible_box: [Math.max(1, width), Math.max(1, height), offset?.[1] ?? 0] } : {}),
++      elements: parts.flatMap(({ elements }) => elements),
++      groups: parts.map(({ group }) => group),
++      outliner: childrenOf(undefined),
++    },
++    identifier: `geometry.${name}`,
++    others: geometries.filter((entry) => entry !== chosen).map(({ id }) => id),
++    skipped: bones.filter((bone) => bone.poly_mesh !== undefined).map((bone) => `${bone.name}: poly_mesh`),
++    notes: [
++      ...(inherited === undefined ? [] : [`This geometry extends ${inherited}, whose bones were not merged in.`]),
++      ...(renamed.length ? [`Bone names must be unique without regard to case; renamed: ${renamed.join(", ")}.`] : []),
++      ...parentNotes,
++      ...(unpivoted ? [`${unpivoted} rotated cube(s) without a pivot turn about [0, 0, 0], as in Blockbench.`] : []),
++      ...(mirrored ? [`${mirrored} cube(s) set mirror but have per-face UV, where Blockbench ignores it; an export leaves it out.`] : []),
++      ...(materials.length ? [`Faces use the material instances ${materials.join(", ")}. All faces got the first texture; use bbmodel_edit assign_texture to change some.`] : []),
++      ...(bones.some((bone) => bone.texture_meshes.length) ? ["texture_meshes were imported but bbmodel_export_bedrock_geometry does not write them."] : []),
++      ...(unread.length ? [`Not kept, so an export leaves them out: ${unread.join(", ")}.`] : []),
++    ],
++  };
++}
+diff --git a/headless/server.ts b/headless/server.ts
+index 6e7b0c1..c5642be 100644
+--- a/headless/server.ts
++++ b/headless/server.ts
+@@ -16,6 +16,7 @@ import { VERSION } from "@/lib/constants";
+ import { registerSkills } from "@/lib/skills";
+ import type { IHeadlessContext, IRegistrableTool } from "./tool";
+ import { appTools } from "./tools/app";
++import { bedrockImportTools } from "./tools/bedrock-import";
+ import { convertTools } from "./tools/convert";
+ import { editTools } from "./tools/edit";
+ import { inspectTools } from "./tools/inspect";
+@@ -27,7 +28,7 @@ import { validateTools } from "./tools/validate";
+ export const HEADLESS_SERVER_NAME = "blockbench-mcp-headless";
+ 
+ /** Every headless tool, in listing order. */
+-export const HEADLESS_TOOLS: readonly IRegistrableTool[] = [...inspectTools, ...validateTools, ...editTools, ...particleTools, ...convertTools, ...renderTools, ...appTools];
++export const HEADLESS_TOOLS: readonly IRegistrableTool[] = [...inspectTools, ...validateTools, ...editTools, ...particleTools, ...convertTools, ...bedrockImportTools, ...renderTools, ...appTools];
+ 
+ const INSTRUCTIONS = [
+   "Edits and checks Blockbench .bbmodel files directly on disk, without the Blockbench app, so several agents can work in parallel.",
+@@ -35,6 +36,7 @@ const INSTRUCTIONS = [
+   "Every read returns a revision; pass it as expected_revision when writing so another agent's edits are never overwritten silently.",
+   "Files open in Blockbench do not reload automatically; reopen them after headless edits, and do not edit the same file in both at once.",
+   "Write results carry web_app links that open the model in the Blockbench web app (the file travels in the URL, nothing is uploaded): put web_app.url in your reply to the user, or geometry_url and launcher.file_url when the full URL is too long. bbmodel_web_url makes one for any file.",
++  "Existing Bedrock models: bbmodel_import_bedrock_geometry turns a .geo.json and its PNGs, as paths or sent inline, into a .bbmodel to edit and render; bbmodel_export_bedrock_geometry turns it back.",
+   "Particle effects: bbmodel_particle_effect writes a Bedrock particle file from a preset or design knobs, bbmodel_edit add_locator and set_particle_keyframe place it on an animation, and bbmodel_particle_pack delivers the used effects to a resource pack.",
+   "blockbench_launch starts the Blockbench desktop app with a file, or opens it in the running app.",
+ ].join(" ");
+diff --git a/headless/tools/bedrock-import.ts b/headless/tools/bedrock-import.ts
+new file mode 100644
+index 0000000..8407699
+--- /dev/null
++++ b/headless/tools/bedrock-import.ts
+@@ -0,0 +1,66 @@
++/**
++ * Import tools for Bedrock resource pack files, so models kept as `.geo.json` and
++ * PNG files can be edited and rendered headlessly.
++ *
++ * Every input can be a workspace path or the content itself: an agent whose files
++ * are on another machine sends them in the tool call.
++ *
++ * @module
++ */
++
++import { basename } from "node:path";
++import { z } from "zod";
++import { webAppField } from "../app/web-link";
++import { readJsonArgument } from "../document/json";
++import { applyOperations, operationSchema, stampAiUsage } from "../edit/operations";
++import { importBedrockGeometry } from "../formats/bedrock-import";
++import { defineTool, type IRegistrableTool } from "../tool";
++import { readTexture } from "./edit";
++
++const geometryTool = defineTool({
++  name: "bbmodel_import_bedrock_geometry",
++  title: "Import Bedrock Geometry",
++  description:
++    "Converts Minecraft Bedrock geometry (.geo.json, any format_version) into a new .bbmodel, porting Blockbench's Bedrock import: bones, cubes with box or per-face UV, rotation, mirror, inflate, locators, bindings and visible bounds. Send the geometry and its PNG textures as workspace paths or inline (JSON text, PNG data URLs). bbmodel_export_bedrock_geometry turns the model back into the same geometry. Anything that would not survive that is listed in skipped and notes.",
++  parameters: {
++    geometry: z.string().min(1).describe("Path to a .geo.json file inside the workspace, or the geometry JSON itself as a string."),
++    identifier: z.string().min(1).optional().describe("Geometry to import when the file has several, such as geometry.pig; defaults to the first."),
++    textures: z.array(z.string().min(1)).default([]).describe("PNG textures to embed, each a path inside the workspace or a data:image/png;base64 URL. The first one goes on every face."),
++    output: z.string().min(1).describe("New .bbmodel path inside the workspace."),
++    format: z.enum(["bedrock", "bedrock_block"]).optional().describe("Entity or block model; defaults to bedrock_block for files under models/blocks, otherwise bedrock."),
++    overwrite: z.boolean().default(false),
++  },
++  readOnly: false,
++  destructive: true,
++  async execute({ geometry, identifier, textures, output, format, overwrite }, context) {
++    const { json, path: source } = await readJsonArgument(context.store, geometry, "geometry");
++    const isBlock = source !== undefined && /[\\/]models[\\/]blocks[\\/]/.test(source);
++    const imported = importBedrockGeometry(json, {
++      identifier,
++      format: format ?? (isBlock ? "bedrock_block" : "bedrock"),
++      ...(source === undefined ? {} : { name: basename(source).replace(/(\.geo)?\.json$/, "") }),
++      ...(textures.length > 0 ? { texture: 0 } : {}),
++    });
++    // Data URLs carry no name, so those textures are named after the model.
++    const images = await Promise.all(
++      textures.map((image, index) => readTexture(context.store, image, image.startsWith("data:") ? `${imported.doc.name || "texture"}${index === 0 ? "" : `_${index + 1}`}.png` : undefined)),
++    );
++    const { doc } = applyOperations(imported.doc, operationSchema.array().parse(images.map((image) => ({ op: "add_texture", ...image }))));
++    const stamped = context.aiDisclosure ? stampAiUsage(doc, context.clientName()) : doc;
++    const { path, revision } = await context.store.create(output, stamped, overwrite);
++    return {
++      path,
++      revision,
++      identifier: imported.identifier,
++      counts: { bones: doc.groups.length, cubes: doc.elements.filter((element) => element.type === "cube").length, locators: doc.elements.filter((element) => element.type === "locator").length },
++      textures: images.map(({ uuid, name, width, height }) => ({ uuid, name, width, height })),
++      ...(imported.others.length > 0 ? { other_geometries: imported.others } : {}),
++      skipped: imported.skipped,
++      notes: [...imported.notes, ...(imported.others.length > 0 ? ["An export writes only this geometry. Put it back into the original file next to the other geometries."] : [])],
++      ...(await webAppField(stamped, path, context.webApp)),
++    };
++  },
++});
++
++/** Bedrock import tools. */
++export const bedrockImportTools: readonly IRegistrableTool[] = [geometryTool];
+diff --git a/headless/tools/edit.ts b/headless/tools/edit.ts
+index fcd6028..3a7a4a8 100644
+--- a/headless/tools/edit.ts
++++ b/headless/tools/edit.ts
+@@ -126,6 +126,17 @@ const editTool = defineTool({
+   },
+ });
+ 
++/**
++ * Reads a PNG from a workspace path or a data URL into the fields of an `add_texture` operation.
++ *
++ * @param name - Texture name; defaults to the file name.
++ */
++export async function readTexture(store: IHeadlessContext["store"], image: string, name?: string): Promise<{ uuid: string; name: string; source: string; width: number; height: number }> {
++  const imagePath = image.startsWith("data:") ? undefined : store.resolvePath(image, [".png"]);
++  const bytes = imagePath ? new Uint8Array(await Bun.file(imagePath).arrayBuffer()) : decodePngDataUrl(image);
++  return { uuid: crypto.randomUUID(), name: name ?? imagePath?.split(/[\\/]/).at(-1) ?? "texture.png", source: pngDataUrl(bytes), ...pngSize(bytes) };
++}
++
+ const addTextureTool = defineTool({
+   name: "bbmodel_add_texture",
+   title: "Add Texture",
+@@ -146,14 +157,9 @@ const addTextureTool = defineTool({
+   // assign_to replaces the textures those faces had.
+   destructive: true,
+   async execute({ file, expected_revision, image, name, material, channel, wrap_mode, render_mode, assign_to }, context) {
+-    const isDataUrl = image.startsWith("data:");
+-    const imagePath = isDataUrl ? undefined : context.store.resolvePath(image, [".png"]);
+-    const bytes = imagePath ? new Uint8Array(await Bun.file(imagePath).arrayBuffer()) : decodePngDataUrl(image);
+-    const { width, height } = pngSize(bytes);
+-    const textureName = name ?? imagePath?.split(/[\\/]/).at(-1) ?? "texture.png";
+-    const uuid = crypto.randomUUID();
++    const { uuid, name: textureName, source, width, height } = await readTexture(context.store, image, name);
+     const operations = operationSchema.array().parse([
+-      { op: "add_texture", name: textureName, source: pngDataUrl(bytes), width, height, uuid, material, channel, wrap_mode, render_mode },
++      { op: "add_texture", name: textureName, source, width, height, uuid, material, channel, wrap_mode, render_mode },
+       ...(assign_to.length > 0 ? [{ op: "assign_texture", targets: assign_to, texture: uuid }] : []),
+     ]);
+     const written = await context.store.update(file, expected_revision, ({ doc }) => {

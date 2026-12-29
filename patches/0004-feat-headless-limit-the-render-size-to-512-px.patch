@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rubik-cube-man <1919557+rubik-cube-man@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:23:57 +0000
+Subject: [PATCH 4/4] feat(headless): limit the render size to 512 px
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ headless/README.md        |  2 +-
+ headless/render/limits.ts | 12 ++++++++++++
+ headless/server.test.ts   | 14 ++++++++++++++
+ headless/tools/render.ts  | 15 ++++++++++-----
+ 4 files changed, 37 insertions(+), 6 deletions(-)
+ create mode 100644 headless/render/limits.ts
+
+diff --git a/headless/README.md b/headless/README.md
+index 504d670..d3b47f8 100644
+--- a/headless/README.md
++++ b/headless/README.md
+@@ -80,7 +80,7 @@ bun run headless/call.ts --root ./models bbmodel_edit @ops.json
+ | `bbmodel_export_java_block`, `bbmodel_import_java_block` | Java Edition block/item model `.json` out and in, ported from Blockbench's Java Block/Item codec |
+ | `bbmodel_export_modded_entity` | Java entity model class from Blockbench's Modded Entity templates (Forge 1.7–1.17+, Fabric Yarn) |
+ | `bbmodel_import_bedrock_geometry`, `bbmodel_import_bedrock_animation` | Turn Bedrock geometry, textures and animations into a `.bbmodel`; files can be paths or sent inline |
+-| `bbmodel_render`, `bbmodel_contact_sheet` | Render one view, or several views at once, to PNG |
++| `bbmodel_render`, `bbmodel_contact_sheet` | Render one view, or several views at once, to PNG; the size limits are in `render/limits.ts` |
+ | `bbmodel_web_url` | Link that opens a model in the Blockbench web app with the file inside the URL |
+ | `blockbench_launch` | Start the Blockbench desktop app, optionally opening a file, and wait for its MCP plugin if asked |
+ 
+diff --git a/headless/render/limits.ts b/headless/render/limits.ts
+new file mode 100644
+index 0000000..6489663
+--- /dev/null
++++ b/headless/render/limits.ts
+@@ -0,0 +1,12 @@
++/**
++ * Render size limits. Time and memory grow with the pixel count, so a server on
++ * shared or small hardware can lower these.
++ *
++ * @module
++ */
++
++/** Largest width and height of a render. */
++export const MAX_RENDER_PX = 512;
++
++/** Largest width and height of each contact sheet view. */
++export const MAX_SHEET_PX = 512;
+diff --git a/headless/server.test.ts b/headless/server.test.ts
+index c9671b3..fa8884b 100644
+--- a/headless/server.test.ts
++++ b/headless/server.test.ts
+@@ -6,6 +6,7 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+ import type { CallToolResult } from "@modelcontextprotocol/client";
+ import { McpServer } from "@modelcontextprotocol/server";
+ import { z } from "zod";
++import { MAX_RENDER_PX, MAX_SHEET_PX } from "./render/limits";
+ import { ModelStore } from "./document/store";
+ import { BbRenderer, buildRenderArgs, Semaphore } from "./render/bb-render";
+ import { createHeadlessServer, HEADLESS_TOOLS } from "./server";
+@@ -176,6 +177,19 @@ describe("headless MCP server", () => {
+     expect(outside.isError).toBe(true);
+   });
+ 
++  test("refuses renders over the size limit and states it up front", async () => {
++    const { client, call } = await connect(root, "limits");
++    const { tools } = await client.listTools();
++    for (const [name, field, max] of [["bbmodel_render", "width", MAX_RENDER_PX], ["bbmodel_render", "height", MAX_RENDER_PX], ["bbmodel_contact_sheet", "size", MAX_SHEET_PX]] as const) {
++      const tool = tools.find((entry) => entry.name === name);
++      expect(tool?.description).toContain(`limited to ${max} px; larger renders are not allowed`);
++      expect(tool?.inputSchema.properties?.[field]).toMatchObject({ maximum: max });
++      const refused = await call(name, { file: "any.bbmodel", [field]: max + 1 });
++      expect(refused.isError).toBe(true);
++      expect(JSON.stringify(refused.content)).toContain(`This server renders at most ${max} px. Larger renders are not allowed`);
++    }
++  });
++
+   test("annotations disclose destructive writes and the render engine's install", async () => {
+     const { client } = await connect(root, "lister");
+     const { tools } = await client.listTools();
+diff --git a/headless/tools/render.ts b/headless/tools/render.ts
+index c459f53..e1da43c 100644
+--- a/headless/tools/render.ts
++++ b/headless/tools/render.ts
+@@ -15,6 +15,7 @@ import type { CallToolResult } from "@modelcontextprotocol/server";
+ import { z } from "zod";
+ import { RENDER_PRESETS, RENDER_VIEWS, type IRenderRequest, type RenderView } from "../render/bb-render";
+ import { writeRenderInput } from "../render/input";
++import { MAX_RENDER_PX, MAX_SHEET_PX } from "../render/limits";
+ import { defineTool, fileParam, type IHeadlessContext, type IRegistrableTool } from "../tool";
+ 
+ const clipParams = {
+@@ -22,6 +23,10 @@ const clipParams = {
+   time: z.number().min(0).default(0).describe("Clip time in seconds."),
+ };
+ 
++/** A width or height up to `max`, with an error that tells the agent not to retry larger. */
++const sizeParam = (max: number, preferred: number) =>
++  z.number().int().min(64).max(max, `This server renders at most ${max} px. Larger renders are not allowed; ask for ${max} or less.`).default(Math.min(preferred, max));
++
+ /** Side effect of the first render, stated so clients can ask before it happens (see `../render/runtime`). */
+ const FIRST_RENDER_NOTE =
+   "The first render on a machine downloads and installs the render engine's packages with npm (three, three-blockbench and Dawn, about 130 MB) into a per-user cache folder; later renders reuse them.";
+@@ -45,13 +50,13 @@ async function imageContent(path: string): Promise<CallToolResult["content"][num
+ const renderTool = defineTool({
+   name: "bbmodel_render",
+   title: "Render Model",
+-  description: `Renders a .bbmodel file to a PNG with bb-render (headless three.js WebGPU), without Blockbench. Returns the image and its path. Optionally poses the model at a time in an animation clip. Views are relative to the model's front (-Z). ${FIRST_RENDER_NOTE}`,
++  description: `Renders a .bbmodel file to a PNG with bb-render (headless three.js WebGPU), without Blockbench. Returns the image and its path. Optionally poses the model at a time in an animation clip. Views are relative to the model's front (-Z). Width and height are limited to ${MAX_RENDER_PX} px; larger renders are not allowed on this server. ${FIRST_RENDER_NOTE}`,
+   parameters: {
+     file: fileParam,
+     view: z.enum(RENDER_VIEWS).default("three-quarter"),
+     preset: z.enum(RENDER_PRESETS).optional().describe("bb-render preset; icon is orthographic with a transparent background."),
+-    width: z.number().int().min(64).max(4096).default(768),
+-    height: z.number().int().min(64).max(4096).default(768),
++    width: sizeParam(MAX_RENDER_PX, 768).describe(`Pixels, at most ${MAX_RENDER_PX}.`),
++    height: sizeParam(MAX_RENDER_PX, 768).describe(`Pixels, at most ${MAX_RENDER_PX}.`),
+     transparent: z.boolean().default(false),
+     orthographic: z.boolean().default(false),
+     lighting: z.enum(["studio", "outdoor", "flat"]).optional(),
+@@ -96,11 +101,11 @@ const DEFAULT_SHEET_VIEWS: RenderView[] = ["front", "right", "back", "left", "th
+ const contactSheetTool = defineTool({
+   name: "bbmodel_contact_sheet",
+   title: "Render Contact Sheet",
+-  description: `Renders several named views of a .bbmodel (front, right, back, left, three-quarter, top by default) with identical settings and returns every image, labeled. Use it to review a model from all sides in one call, for example after bbmodel_validate. Flat lighting and an orthographic camera make faces easy to compare. ${FIRST_RENDER_NOTE}`,
++  description: `Renders several named views of a .bbmodel (front, right, back, left, three-quarter, top by default) with identical settings and returns every image, labeled. Use it to review a model from all sides in one call, for example after bbmodel_validate. Flat lighting and an orthographic camera make faces easy to compare. Each view is limited to ${MAX_SHEET_PX} px; larger renders are not allowed on this server. ${FIRST_RENDER_NOTE}`,
+   parameters: {
+     file: fileParam,
+     views: z.array(z.enum(RENDER_VIEWS)).min(1).max(7).default(DEFAULT_SHEET_VIEWS),
+-    size: z.number().int().min(64).max(2048).default(384).describe("Width and height of each view."),
++    size: sizeParam(MAX_SHEET_PX, 384).describe(`Width and height of each view in pixels, at most ${MAX_SHEET_PX}.`),
+     orthographic: z.boolean().default(true),
+     lighting: z.enum(["studio", "outdoor", "flat"]).default("flat"),
+     ...clipParams,

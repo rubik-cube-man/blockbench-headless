@@ -1,7 +1,7 @@
 # Blockbench MCP plugin, headless mode, behind supergateway (Streamable HTTP).
 # Renders in software with Mesa lavapipe, so no GPU is needed. x86_64 only.
 #
-# Build context: this folder (needs entrypoint.sh and locks/).
+# Build context: this folder (needs entrypoint.sh, locks/ and patches/).
 
 # trixie, not bookworm: Dawn rejects the lavapipe of bookworm (Mesa 22.3.6):
 # "Vulkan shaderUniform*ArrayDynamicIndexing required". Mesa 25 in trixie works.
@@ -10,17 +10,45 @@ ARG BUN_IMAGE=docker.io/oven/bun:1.4.2-slim@sha256:cb3bbbb08e13a4a2ff400f24c7a2a
 
 FROM ${BUN_IMAGE} AS bun
 
-# ---- build: plugin, render engine and supergateway -------------------------
-FROM ${NODE_IMAGE} AS build
+# ---- source: the plugin with this repository's patches ----------------------
+FROM ${NODE_IMAGE} AS source
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN apt-get update && apt-get install -y --no-install-recommends patch
 
 # Plugin v1.11.0, pinned to its commit.
 ARG PLUGIN_COMMIT=e6d0faeb2cee251b9ef2f9e99fe70c0a3cdeedbb
 ADD https://codeload.github.com/jasonjgardner/blockbench-mcp-plugin/tar.gz/${PLUGIN_COMMIT} /tmp/plugin.tar.gz
-RUN mkdir -p /opt/blockbench-mcp \
- && tar -xzf /tmp/plugin.tar.gz -C /opt/blockbench-mcp --strip-components=1 \
- && cd /opt/blockbench-mcp \
- && bun install --frozen-lockfile --production --ignore-scripts \
+COPY patches/ /tmp/patches/
+WORKDIR /opt/blockbench-mcp
+# A patch that does not apply exactly stops the build.
+RUN tar -xzf /tmp/plugin.tar.gz --strip-components=1 \
+ && for patch in /tmp/patches/*.patch; do \
+      echo "Applying $(basename "$patch")"; \
+      patch -p1 --forward --fuzz=0 < "$patch" || exit 1; \
+    done
+
+# Render limits in pixels: the width and height of a render, and of each contact sheet view.
+ARG MAX_RENDER_PX=512
+ARG MAX_SHEET_PX=512
+RUN set -eu; \
+    for limit in "MAX_RENDER_PX=$MAX_RENDER_PX" "MAX_SHEET_PX=$MAX_SHEET_PX"; do \
+      name=${limit%%=*}; value=${limit#*=}; \
+      case $value in ''|0*|*[!0-9]*) echo "$name must be a whole number, not '$value'" >&2; exit 1;; esac; \
+      if [ "$value" -lt 64 ] || [ "$value" -gt 4096 ]; then echo "$name must be between 64 and 4096" >&2; exit 1; fi; \
+      sed -i "s/^export const $name = [0-9]*;/export const $name = $value;/" headless/render/limits.ts; \
+      grep -qx "export const $name = $value;" headless/render/limits.ts; \
+    done; \
+    if [ "$MAX_SHEET_PX" -gt "$MAX_RENDER_PX" ]; then echo "MAX_SHEET_PX must not exceed MAX_RENDER_PX" >&2; exit 1; fi
+
+# ---- test: the plugin's headless tests, which need its development packages --
+FROM source AS test
+RUN bun install --frozen-lockfile --ignore-scripts && bun test headless && touch /tmp/passed
+
+# ---- build: plugin, render engine and supergateway -------------------------
+FROM source AS build
+# Nothing uses this file. It makes the build wait for the tests, and fail with them.
+COPY --from=test /tmp/passed /tmp/passed
+RUN bun install --frozen-lockfile --production --ignore-scripts \
  # The image brings its own Bun, so drop the copies the `bun` npm package installs.
  && rm -rf node_modules/bun node_modules/@oven node_modules/.bin/bun node_modules/.bin/bunx \
            docs benchmarks tests releases
