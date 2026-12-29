@@ -77,7 +77,7 @@ These figures include the server itself, which uses about 100 MB when idle plus 
 
 **Renders pile up in `/tmp`.** A render without an `output` path stays there until the container is removed. Put a size limit on that volume.
 
-**Bedrock geometry can lose its name.** For a model without a `model_identifier`, which includes new ones from `bbmodel_create`, `bbmodel_export_bedrock_geometry` in v1.11.0 writes the identifier `geometry.` with nothing after it. Pass `identifier` in the call.
+**Bedrock geometry can lose its name.** For a model whose `model_identifier` is empty, as in new ones from `bbmodel_create`, `bbmodel_export_bedrock_geometry` in v1.11.0 writes the identifier `geometry.` with nothing after it. Pass `identifier` in the call.
 
 **Thin colored lines can appear along some edges** in renders, where faces use neighboring regions of one texture. It is not known whether a GPU would draw them too.
 
